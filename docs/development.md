@@ -41,9 +41,9 @@ Rust 与前端依赖分别由 `backend/Cargo.lock` 和 `frontend/pnpm-lock.yaml`
 
 ## 自动构建与发布
 
-本分支 v1.1.0 新增逐账号自动循环。循环使用已有指纹引擎和任务队列，单独持久保存账号时钟和待处理动作，旧计划在循环开启时停止自动调度。
+本分支 v1.0.2 新增逐账号自动循环。循环使用已有指纹引擎和任务队列，单独持久保存账号时钟和待处理动作，旧计划在循环开启时停止自动调度。
 
-本分支 v1.0.1 适配 CPR 3.71.0。SDK 与官方打包器固定到该版本的提交 `8f13e01dc723aa819475e921c8bc2655e00089af`，清单范围为 `=3.71.0`。依据为官方[清单文档](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/crates/gateway-plugin/sdk/docs/manifest.md)、[宿主合同](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/crates/gateway-plugin/runtime/plugin-host-compatibility.json)及[打包文档](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/apps/plugin-cli/README.md)。
+本分支适配 CPR 3.71.0。SDK 与官方打包器固定到该版本的提交 `8f13e01dc723aa819475e921c8bc2655e00089af`，清单范围为 `=3.71.0`。依据为官方[清单文档](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/crates/gateway-plugin/sdk/docs/manifest.md)、[宿主合同](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/crates/gateway-plugin/runtime/plugin-host-compatibility.json)及[打包文档](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/apps/plugin-cli/README.md)。
 
 本次适配的依赖安装、检查、测试和打包均交给 GitHub Actions，本地只编辑文件。下方本地命令保留为开发参考。
 

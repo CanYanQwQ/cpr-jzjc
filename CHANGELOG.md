@@ -1,6 +1,6 @@
 # 更新日志
 
-本分支基于上游 v3.8.0，自 v1.0.1 起适配 CPR 3.71.0，v1.1.0 新增逐账号自动循环。当前安装包见[本仓库 Releases](https://github.com/CanYanQwQ/cpr-jzjc/releases)，下方保留[上游版本记录](https://github.com/Victor-Tau/cpr-jzjc/releases)。当前用法见[使用指南](docs/usage.md)。
+本分支基于上游 v3.8.0，v1.0.2 适配 CPR 3.71.0 并新增逐账号自动循环。当前安装包见[本仓库 Releases](https://github.com/CanYanQwQ/cpr-jzjc/releases)，下方保留[上游版本记录](https://github.com/Victor-Tau/cpr-jzjc/releases)。当前用法见[使用指南](docs/usage.md)。
 
 ## 宿主兼容性
 
@@ -8,8 +8,7 @@
 
 | 插件版本 | CPR 宿主范围 |
 | --- | --- |
-| 1.1.0（本分支） | 仅 3.71.0 正式版（RPC v9，middleware v7） |
-| 1.0.1（本分支） | 仅 3.71.0 正式版（RPC v9，middleware v7） |
+| 1.0.2（本分支） | 仅 3.71.0 正式版（RPC v9，middleware v7） |
 | 3.8.0 | 3.70.0-rc.4、3.70.0、3.70.1-rc.N（RPC v9，middleware v7） |
 | 3.7.2 | >=3.70.0-rc.4、<=3.70.0（RPC v9，middleware v7） |
 | 3.7.1 | 清单声明 >=3.70.0-rc.3、<=3.70.0，实际使用 RPC v7，仅适用 RC3 |
@@ -75,7 +74,7 @@
 
 升级时通过宿主更新现有插件实例，可保留兼容 schema 下的配置、计划、历史与指纹库。版本中特有的数据保留变化在对应条目注明。
 
-## [1.1.0](https://github.com/CanYanQwQ/cpr-jzjc/releases/tag/v1.1.0)
+## [1.0.2](https://github.com/CanYanQwQ/cpr-jzjc/releases/tag/v1.0.2)
 
 - 新增逐账号指纹自动循环，首次等待、正常间隔和降智间隔分别可设置，默认 30 分钟、30 分钟、48 小时。已有账号从首次启用开始，新账号使用 CPR 服务端添加时间。
 - 正常去向改为手动逐账号多选目标，未设置时使用统一兜底组；确认降智进入降智组，恢复后回到正常循环，检测中不临时移组。
@@ -84,16 +83,11 @@
 - 启用循环后统一接管触发，防止旧计划、被动和日志绕过账号冷却；旧功能配置保留，循环默认关闭。
 - GitHub Actions 执行双架构 RPC 测试与官方打包，并在 x86_64 运行 Chromium 桌面、移动页面回归。
 
-[详细说明](docs/releases/v1.1.0.md)
+[详细说明](docs/releases/v1.0.2.md)
 
-## [1.0.1](https://github.com/CanYanQwQ/cpr-jzjc/releases/tag/v1.0.1)
+## 1.0.1（已撤下）
 
-- 按 CPR 3.71.0 的官方清单、宿主合同和打包文档适配，SDK 与官方 CLI 固定到该正式版提交 `8f13e01dc723aa819475e921c8bc2655e00089af`。
-- 宿主范围为 `=3.71.0`，保留 RPC v9、现有五项能力及私有状态格式；检测逻辑沿用上游 v3.8.0。
-- 兼容性测试接受 3.71.0 及构建元数据，拒绝旧版、预发布版和未核对的后续版本。
-- GitHub Actions 对 Linux x86_64、ARM64 执行测试、官方 CLI 打包和安装包回归；正式 tag 发布也执行完整检查。
-
-[详细说明](docs/releases/v1.0.1.md)
+曾按 CPR 3.71.0 官方文档固定 SDK 与打包器，并完成 GitHub 双架构测试及打包。该历史版本已撤下，不再提供下载；真实执行记录保留在[验证记录](docs/verification.md)。
 
 ## [3.8.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.8.0)
 
