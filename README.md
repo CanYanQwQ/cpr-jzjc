@@ -67,6 +67,8 @@
 
 [手机设置页面](docs/screenshots/cycle-settings-mobile.png) · [手机账户页面](docs/screenshots/cycle-accounts-mobile.png)
 
+[手动与一键检测确认窗口](docs/screenshots/cycle-manual-confirmation.png) · [手机确认窗口](docs/screenshots/cycle-manual-confirmation-mobile.png)
+
 </details>
 
 <details>
