@@ -45,6 +45,27 @@ svg.lucide{stroke-width:1.85;flex:none}
 .field-label{font-weight:500;color:var(--label)}
 .help{font-size:var(--text-footnote);line-height:1.6;color:var(--label-3)}
 
+/* Native inputs share the library text-field look: hairline, accent focus ring. */
+.control {
+  width: 100%; min-width: 0; height: var(--z-control-height); padding: 0 12px;
+  border: 0; border-radius: var(--radius-control); outline: 0;
+  background: var(--z-input-bg); color: var(--label);
+  box-shadow: var(--z-input-shadow);
+  font-size: var(--z-font-size); font-weight: 500;
+  transition: box-shadow var(--dur-hover) var(--ease-out), background-color var(--dur-hover) var(--ease-out);
+}
+.control:hover:not(:focus) { box-shadow: var(--z-input-hover-shadow); }
+.control:focus { box-shadow: var(--z-input-active-shadow); }
+.control[aria-invalid=true] { box-shadow: inset 0 0 0 1px var(--red); }
+.control[aria-invalid=true]:focus { box-shadow: var(--z-input-error-active-shadow); }
+.control:disabled, .control[readonly] { background: var(--surface-fill); }
+.control::placeholder { font-weight: 400; color: var(--label-3); opacity: .85; }
+.control[type=number] { appearance: textfield; -moz-appearance: textfield; font-variant-numeric: tabular-nums; }
+.control[type=number]::-webkit-inner-spin-button, .control[type=number]::-webkit-outer-spin-button { margin: 0; appearance: none; -webkit-appearance: none; }
+textarea.control { height: auto; padding: 9px 12px; line-height: 1.6; resize: vertical; font-weight: 400; }
+textarea.control.mono { font-size: 12px; }
+html[data-theme='dark'] .control { color-scheme: dark; }
+
 /* Pill: compact status capsule; add .dot for a leading status dot. */
 .pill{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 9px;border-radius:var(--radius-pill);font-size:var(--text-footnote);font-weight:500;line-height:1;white-space:nowrap;background:var(--neutral-tint);color:var(--label-2)}
 .pill.dot::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}

@@ -26,6 +26,82 @@ def equivalent(before, after):
         assert before == after, (before, after)
 
 
+def upgrade_v103(roots, manifests):
+    """Exercise the published 1.0.3 schema rather than synthesizing its JSON."""
+    old=Host(binary=roots[0]/"bin/modeltrace-health",protocol_version=manifests[0]["package"]["protocolVersion"])
+    try:
+        bootstrap=old.request("api/bootstrap")
+        cfg=bootstrap["config"]
+        cfg.update(keyId="key-test",requestModel="gpt-6.3-astra",reasoningEffort="xhigh",
+                   lowConfidencePercent=0,degradedPercent=100,retryDelaySeconds=0,
+                   retentionPerAccount=17,timeoutSeconds=180)
+        cfg["cycle"]={"enabled":True,"initialDelayMinutes":37,"normalIntervalMinutes":41,
+            "degradedIntervalMinutes":3000,"scope":"ids","accountIds":["acct-test"],
+            "fallbackGroupId":"group-test","degradedGroupId":"group-degraded",
+            "accountGroups":{"acct-test":["group-test"]}}
+        old.request("api/config",{"config":cfg,"revision":bootstrap["configRevision"]})
+        old.tick()
+        request={"accountIds":["acct-test"],"requestId":"v103-history-and-clock"}
+        identity=old.request("api/submit",request)["submitted"][0]
+        for _ in range(8):
+            report=old.request("api/report?id="+identity)
+            if report["status"] not in ("queued","running"):break
+            old.tick()
+        assert report["status"]=="completed",report
+        old.tick()
+        report=old.request("api/report?id="+identity)
+        before=old.request("api/bootstrap")
+        clocks=old.request("api/cycle")
+        assert clocks["accounts"][0]["lastVerdict"]=="healthy",clocks
+        assert "testCount" not in report
+        assert all("testIndex" not in row and "output" not in row for row in report["rounds"])
+        state=copy.deepcopy(old.state)
+    finally:
+        old.close()
+    current=Host(binary=roots[1]/"bin/modeltrace-health",state=state,protocol_version=manifests[1]["package"]["protocolVersion"])
+    try:
+        after=current.request("api/bootstrap")
+        restored=current.request("api/report?id="+identity)
+        new_counts=["fingerprintNormalTests","fingerprintRecoveryTests","candyNormalTests","candyRecoveryTests"]
+        assert [after["config"][key] for key in new_counts]==[2,3,2,3]
+        for key,value in before["config"].items():
+            if key=="cycle":
+                for field,previous in value.items():equivalent(previous,after["config"][key][field])
+                assert after["config"][key].get("detectionMethod","fingerprint")=="fingerprint"
+            elif key=="schedule":
+                for field,previous in value.items():equivalent(previous,after["config"][key][field])
+            elif key=="schedules":
+                for previous,next_plan in zip(value,after["config"].get(key,[])):
+                    for field,entry in previous.items():
+                        if field=="schedule":
+                            for name,setting in entry.items():equivalent(setting,next_plan[field][name])
+                        else:equivalent(entry,next_plan[field])
+            else:
+                equivalent(value,after["config"][key])
+        assert after["banks"]["active"]["hash"]==before["banks"]["active"]["hash"]
+        assert after["nextDue"]==before["nextDue"]
+        assert current.request("api/cycle")==clocks,"upgrade changed independent clocks or confirmed verdict"
+        for key in ["status","verdict","rounds","attempts","bankHash","bankCommit","disableState","groupState","cycle"]:
+            equivalent(report[key],restored[key])
+        assert current.request("api/submit",request)["submitted"]==[identity]
+        current.tick()
+        assert not current.executions,"completed 1.0.3 probe replayed after upgrade"
+        assert current.request("api/cycle")==clocks
+        assert not current.updates
+        # Defaults apply to new snapshots, while the old report stays single-test.
+        next_id=current.request("api/submit",{"accountIds":["acct-test"],"requestId":"new-default-after-v103","method":"fingerprint"})["submitted"][0]
+        for _ in range(10):
+            fresh=current.request("api/report?id="+next_id)
+            if fresh["status"] not in ("queued","running"):break
+            current.tick()
+        assert fresh["testCount"]==2 and len(current.executions)==2,fresh
+        assert fresh["verdict"]=="no_match",fresh
+        equivalent(restored["rounds"],current.request("api/report?id="+identity)["rounds"])
+        print(f"Upgrade 1.0.3 -> {manifests[1]['version']}: original settings, fingerprint history and independent clocks retained; no probe replay; new 2/3 defaults applied only to new jobs.")
+    finally:
+        current.close()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("previous_package", type=Path)
@@ -38,6 +114,9 @@ def main():
                 archive.extractall(root, filter="data")
         manifests = [json.loads((root / "plugin.json").read_text()) for root in roots]
         assert all(namespace in manifests[1]["state"] for namespace in manifests[0]["state"])
+        if manifests[0]["version"]=="1.0.3":
+            upgrade_v103(roots,manifests)
+            return
         old = Host(binary=roots[0] / "bin/modeltrace-health", protocol_version=manifests[0]["package"]["protocolVersion"])
         try:
             bootstrap = old.request("api/bootstrap")

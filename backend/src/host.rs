@@ -664,10 +664,9 @@ pub async fn execute(
 ) -> Result<ExecutionResult, Box<ExecutionError>> {
     let cfg = &job.config;
     let method = job.current_method();
-    let model = if method == DetectionMethod::Fingerprint {
-        &cfg.request_model
-    } else {
-        crate::domain::ASTRA_MODEL
+    let model = match method {
+        DetectionMethod::Audio | DetectionMethod::TopP => crate::domain::ASTRA_MODEL,
+        _ => &cfg.request_model,
     };
     let mut stream = None;
     let mut request_id = None;
@@ -869,6 +868,18 @@ pub async fn execute(
         return Ok(ExecutionResult {
             request_id,
             text: None,
+            diagnostics,
+        });
+    }
+    if matches!(method, DetectionMethod::Candy | DetectionMethod::Pelican)
+        && kind == "completed"
+        && !matches!(&result, Ok(Err(_)))
+        && !progress.is_cancelled(&job.id)
+        && let Some(text) = response.text()
+    {
+        return Ok(ExecutionResult {
+            request_id,
+            text: Some(text),
             diagnostics,
         });
     }

@@ -80,7 +80,7 @@ class Host:
         self.identity="original";self.model_like=True;self.bank=(LMFPD/"bundle.json").read_bytes();self.detector=(LMFPD/"shared_detector.bin").read_bytes()
         self.disable_calls=0;self.fail_disable=False;self.sequence=1
         self.fail_put=None;self.model_read_delay=0;self.model_response_delay=0;self.callback_response_delay=0
-        self.additional_accounts=[];self.error_logs=[];self.error_log_queries=[];self.fail_error_log=False
+        self.additional_accounts=[];self.error_logs=[];self.error_log_queries=[];self.fail_error_log=False;self.luna_fixture=False
         self.added_at='2026-01-01T00:00:00Z'
         self.groups=[{'id':'group-test','name':'测试组'},{'id':'group-degraded','name':'降智隔离组'}]
         self.memberships=['group-test'];self.move_calls=0;self.fail_move=False;self.ignore_move=False;self.updates=[]
@@ -390,13 +390,28 @@ class Integration(unittest.TestCase):
         # longer forces retests. Those cases now send a reply that fails the language-model sequence check,
         # which yields no ranking and the same low-confidence retest path.
         if 'lowConfidencePercent' in overrides:self.host.model_like=overrides['lowConfidencePercent']<100
-        b=self.host.request('api/bootstrap');c=b['config'];c.update({'keyId':'key-test','retryDelaySeconds':0});c.update(overrides)
+        # Existing cases exercise one complete fingerprint evaluation. New
+        # outer-repeat cases explicitly select 2/3 or inspect fresh defaults.
+        b=self.host.request('api/bootstrap');c=b['config'];c.update({'keyId':'key-test','retryDelaySeconds':0,
+            'fingerprintNormalTests':1,'fingerprintRecoveryTests':1});c.update(overrides)
         self.host.request('api/config',{'config':c,'revision':b['configRevision']});return c
     def submit(self):return self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':'submit-one'})['submitted'][0]
     def confirmed_config(self, **overrides):
-        self.host.request('api/banks/builtin',{})
-        cfg=dict(degradedModels=[m['id'] for m in json.loads(self.host.bank)['models']],lowConfidencePercent=0,degradedPercent=0)
+        self.luna_bank()
+        cfg=dict(degradedModels=['gpt-5.6-luna'],lowConfidencePercent=0,degradedPercent=0)
         cfg.update(overrides);return self.config(**cfg)
+
+    def luna_bank(self):
+        """Keep real scoring while making the deterministic reply's label Luna."""
+        if self.host.luna_fixture:return
+        # model_reply ranks Haiku in the bundled conformance data. Swap only
+        # fixture labels in both metadata files; never change the detector math.
+        for before,after in [('claude-haiku-4.5','fixture-haiku'),
+                             ('gpt-5.6-luna','claude-haiku-4.5'),('fixture-haiku','gpt-5.6-luna')]:
+            mutate_bank(self.host,rename=(before,after))
+        self.host.request('api/banks/check',{})
+        self.host.request('api/banks/apply',{})
+        self.host.luna_fixture=True
 
     def cycle_config(self, cycle=None, degraded=False, initialize=True, **overrides):
         for group in ['group-fallback','group-normal-a','group-normal-b']:
@@ -405,11 +420,11 @@ class Integration(unittest.TestCase):
                       degradedIntervalMinutes=2880,scope='all',accountIds=[],
                       fallbackGroupId='group-fallback',degradedGroupId='group-degraded',accountGroups={})
         settings.update(cycle or {})
-        models=[m['id'] for m in json.loads(self.host.bank)['models']]
-        # The requested model is exempt from the degraded list. This makes a
-        # healthy round independent of the fingerprint bank's highest candidate.
-        detection=dict(requestModel='cycle-fingerprint-model',aliases={} if degraded else {'cycle-fingerprint-model':models[0]},
-                       degradedModels=models if degraded else [models[0]],lowConfidencePercent=0,
+        if degraded:self.luna_bank()
+        # New fingerprint jobs classify only Luna; an explicit alias to Luna
+        # retains the original requested-model exemption.
+        detection=dict(requestModel='cycle-fingerprint-model',aliases={} if degraded else {'cycle-fingerprint-model':'gpt-5.6-luna'},
+                       degradedModels=['gpt-5.6-luna'],lowConfidencePercent=0,
                        degradedPercent=0,lowConfidenceRetries=0,failureRetries=0,cycle=settings)
         detection.update(overrides)
         config=self.config(**detection)
@@ -418,6 +433,28 @@ class Integration(unittest.TestCase):
 
     def cycle_rows(self):
         return {row['accountId']:row for row in self.host.request('api/cycle')['accounts']}
+
+    def model_outputs(self, outputs):
+        """Return one deterministic completed response or failure per actual call."""
+        original=self.host.callback
+        offset=len(self.host.executions)
+        def callback(method,params,body):
+            if method!='host.model.stream_read':return original(method,params,body)
+            index=len(self.host.executions)-offset-1
+            self.assertLess(index,len(outputs),'unexpected extra model request')
+            output=outputs[index]
+            if isinstance(output,Exception):raise output
+            return model_events({'type':'response.completed','response':{'status':'completed','output':[
+                {'type':'message','content':[{'type':'output_text','text':output}]}]}},end=True)
+        self.host.callback=callback
+        return offset
+
+    def finish_detection(self, identity, steps=24):
+        for _ in range(steps):
+            report=self.host.request('api/report?id='+identity)
+            if report['status'] not in ('queued','running'):return report
+            self.host.tick()
+        self.fail('detection did not finish within deterministic maintenance steps')
 
     def cycle_restart(self, due=(), edit=None):
         old=self.host
@@ -438,10 +475,453 @@ class Integration(unittest.TestCase):
         if edit:edit(state)
         self.host=Host(state=state)
         self.addCleanup(self.host.close)
-        for field in ['groups','memberships','additional_accounts','added_at','enabled','identity','model_like',
-                      'executions','updates','move_calls','disable_calls','fail_model','fail_move','ignore_move']:
+        for field in ['groups','memberships','additional_accounts','added_at','enabled','identity','model_like','bank','detector',
+                      'executions','updates','move_calls','disable_calls','fail_model','fail_move','ignore_move','luna_fixture']:
             setattr(self.host,field,copy.deepcopy(getattr(old,field)))
         return self.host
+
+    def test_method_defaults_repeat_validation_and_automatic_choices(self):
+        fresh=self.host.request('api/bootstrap')
+        self.assertEqual([fresh['config'][key] for key in
+            ['fingerprintNormalTests','fingerprintRecoveryTests','candyNormalTests','candyRecoveryTests']],[2,3,2,3])
+        self.assertEqual(fresh['config']['detectionMethod'],'fingerprint')
+        config=self.cycle_config()
+        for key in ['fingerprintNormalTests','fingerprintRecoveryTests','candyNormalTests','candyRecoveryTests']:
+            for invalid in [0,11,1.5]:
+                changed=copy.deepcopy(config);changed[key]=invalid
+                self.host.request('api/config/preview',dict(config=changed),ok=False)
+        for method in ['fingerprint','candy']:
+            changed=copy.deepcopy(config);changed['cycle']['detectionMethod']=method
+            self.assertEqual(self.host.request('api/config/preview',dict(config=changed))['config']['cycle']['detectionMethod'],method)
+        changed=copy.deepcopy(config);changed['cycle']['detectionMethod']='pelican'
+        self.host.request('api/config/preview',dict(config=changed),ok=False)
+        for diagnostic in ['candy','pelican']:
+            for update in [dict(detectionMethods=['fingerprint',diagnostic]),dict(confirmationMethod=diagnostic)]:
+                changed=copy.deepcopy(config);changed.update(update)
+                self.host.request('api/config/preview',dict(config=changed),ok=False)
+                self.host.request('api/config',dict(config=changed,
+                    revision=self.host.request('api/bootstrap')['configRevision']),ok=False)
+        self.assertFalse(self.host.executions or self.host.updates)
+
+    def test_candy_manual_fixed_calls_ignore_failures_without_changing_cycle(self):
+        self.cycle_config(candyNormalTests=2,candyRecoveryTests=3,failureRetries=9,
+                          requestModel='gpt-6.3-astra',reasoningEffort='xhigh')
+        before=copy.deepcopy(self.cycle_rows()['acct-test'])
+        request=dict(accountIds=['acct-test'],requestId='candy-manual-fixed',method='candy')
+        offset=self.model_outputs([json.dumps(dict(answer=21,reason='互补形状口味配对。')),SimulatedFault('upstream timeout')])
+        identity=self.host.request('api/submit',request)['submitted'][0]
+        self.assertEqual(self.host.request('api/submit',request)['submitted'],[identity])
+        report=self.finish_detection(identity)
+        self.assertEqual((report['status'],report['verdict']),('completed','no_match'))
+        self.assertEqual(report['testCount'],2)
+        self.assertEqual(report['config']['detectionMethod'],'candy')
+        self.assertEqual((report['config']['requestModel'],report['config']['reasoningEffort']),('gpt-6.3-astra','xhigh'))
+        self.assertEqual(len(self.host.executions)-offset,2)
+        self.assertEqual(self.cycle_rows()['acct-test'],before)
+        self.assertEqual(self.host.move_calls+self.host.disable_calls,0)
+        self.assertEqual(self.host.memberships,['group-test'])
+        self.assertEqual(self.host.request('api/submit',request)['submitted'],[identity])
+        self.host.tick()
+        self.assertEqual(len(self.host.executions)-offset,2)
+        prompt=json.dumps(self.host.executions[offset][1],ensure_ascii=False)
+        for text in ['苹果','桃','瓜','圆','7','9','8','6','4']:
+            self.assertIn(text,prompt)
+        self.assertTrue('星' in prompt or 'star' in prompt)
+        self.assertTrue(any(round.get('answer')==21 for round in report['rounds']))
+        self.assertTrue(any(round.get('output') for round in report['rounds']))
+
+    def test_candy_partial_failures_and_wrong_answers_aggregate_only_valid_samples(self):
+        self.cycle_config(candyNormalTests=2,failureRetries=8,autoDisable=True,autoMoveGroup=True,
+                          targetGroupId='group-degraded',moveBeforeDetection=True,pendingGroupId='group-test')
+        before=copy.deepcopy(self.cycle_rows()['acct-test'])
+        correct=json.dumps(dict(answer=21,reason='配对保证。'))
+        wrong=json.dumps(dict(answer=20,reason='不是21。'))
+        cases=[('wrong-last',[correct,wrong],'degraded'),
+               ('wrong-first',[wrong,correct],'degraded'),
+               ('only-wrong-last',[SimulatedFault('temporary failure'),wrong],'degraded'),
+               ('only-wrong-first',[wrong,SimulatedFault('temporary failure')],'degraded'),
+               ('only-correct-last',[SimulatedFault('temporary failure'),correct],'no_match'),
+               ('no-valid',[SimulatedFault('temporary failure'),SimulatedFault('temporary failure')],'inconclusive')]
+        for request,outputs,verdict in cases:
+            with self.subTest(request=request):
+                offset=self.model_outputs(outputs)
+                identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId=request,method='candy'))['submitted'][0]
+                report=self.finish_detection(identity)
+                self.assertEqual(report['verdict'],verdict)
+                self.assertEqual(len(self.host.executions)-offset,2)
+                self.assertEqual(report['testCount'],2)
+                self.assertEqual(self.cycle_rows()['acct-test'],before)
+                self.assertEqual(self.host.move_calls+self.host.disable_calls,0)
+
+    def test_candy_answer_requires_json_number_not_substring(self):
+        self.config(candyNormalTests=1,failureRetries=7,autoDisable=True,autoMoveGroup=True,targetGroupId='group-degraded')
+        for index,(output,verdict) in enumerate([
+            ('答案21，未提供JSON','inconclusive'),
+            ('{"reason":"答案含有21但缺answer"}','inconclusive'),
+            ('{"answer":"21","reason":"string"}','inconclusive'),
+            ('{"answer":121,"reason":"contains21"}','degraded'),
+            ('{"answer":20,"reason":"the phrase21 is irrelevant"}','degraded'),
+            ('{"answer":21,"reason":"correct"}','no_match'),
+        ]):
+            with self.subTest(output=output):
+                offset=self.model_outputs([output])
+                identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='parse-'+str(index),method='candy'))['submitted'][0]
+                report=self.finish_detection(identity)
+                self.assertEqual(report['verdict'],verdict)
+                self.assertEqual(len(self.host.executions)-offset,1)
+                self.assertEqual(self.host.move_calls+self.host.disable_calls,0)
+
+    def test_candy_cycle_two_checks_then_three_check_recovery(self):
+        self.cycle_config(dict(detectionMethod='candy',accountGroups={'acct-test':['group-normal-a','group-normal-b']}),
+                          candyNormalTests=2,candyRecoveryTests=3,failureRetries=8)
+        self.cycle_restart(['acct-test'])
+        offset=self.model_outputs(['{"answer":21,"reason":"correct"}','{"answer":20,"reason":"wrong"}'])
+        self.host.tick()
+        identity=self.host.request('api/jobs')['jobs'][0]['id']
+        report=self.finish_detection(identity)
+        self.host.tick()
+        self.assertEqual((report['config']['detectionMethod'],report['testCount'],report['verdict']),('candy',2,'degraded'))
+        self.assertEqual(len(self.host.executions)-offset,2)
+        self.assertEqual(self.host.memberships,['group-degraded'])
+        self.assertEqual(self.host.disable_calls,0)
+        degraded=self.cycle_rows()['acct-test']
+        self.assertEqual(degraded['lastVerdict'],'degraded')
+        self.assertGreaterEqual(degraded['nextCheckAt'],report['finishedAt']+2880*60000)
+        self.cycle_restart(['acct-test'])
+        offset=self.model_outputs(['{"answer":21,"reason":"first"}',SimulatedFault('temporary failure'),
+                                   '{"answer":21,"reason":"third"}'])
+        self.host.tick()
+        identity=self.host.request('api/jobs')['jobs'][0]['id']
+        report=self.finish_detection(identity)
+        self.host.tick()
+        self.assertEqual((report['testCount'],report['verdict']),(3,'no_match'))
+        self.assertEqual(len(self.host.executions)-offset,3)
+        self.assertEqual(sorted(self.host.memberships),['group-normal-a','group-normal-b'])
+        restored=self.cycle_rows()['acct-test']
+        self.assertEqual(restored['lastVerdict'],'healthy')
+        self.assertGreaterEqual(restored['nextCheckAt'],report['finishedAt']+30*60000)
+
+    def test_candy_cycle_all_failed_preserves_confirmed_verdict_and_groups(self):
+        self.cycle_config(dict(detectionMethod='candy'),candyNormalTests=1,candyRecoveryTests=3,failureRetries=9)
+        self.cycle_restart(['acct-test'])
+        self.model_outputs(['{"answer":20,"reason":"wrong"}'])
+        self.host.tick()
+        identity=self.host.request('api/jobs')['jobs'][0]['id']
+        self.finish_detection(identity);self.host.tick()
+        previous=copy.deepcopy(self.cycle_rows()['acct-test'])
+        moves=self.host.move_calls
+        self.cycle_restart(['acct-test'])
+        offset=self.model_outputs([SimulatedFault('temporary failure') for _ in range(3)])
+        self.host.tick()
+        identity=self.host.request('api/jobs')['jobs'][0]['id']
+        report=self.finish_detection(identity);self.host.tick()
+        self.assertEqual(report['verdict'],'inconclusive')
+        self.assertEqual(len(self.host.executions)-offset,3)
+        after=self.cycle_rows()['acct-test']
+        self.assertEqual((after['lastVerdict'],after['lastResultAt']),(previous['lastVerdict'],previous['lastResultAt']))
+        self.assertEqual(self.host.memberships,['group-degraded'])
+        self.assertEqual(self.host.move_calls,moves)
+        self.assertGreater(after['nextCheckAt'],int(time.time()*1000)+2879*60000)
+
+    def test_candy_schedule_uses_its_selected_method_and_keeps_other_plan_clock(self):
+        plan=self.plan('candy-plan','group-test')
+        plan['schedule']['detectionMethod']='candy'
+        self.config(schedules=[plan],candyNormalTests=2,requestModel='gpt-6.3-astra',reasoningEffort='xhigh')
+        before=self.host.request('api/bootstrap')['scheduleStates']
+        offset=self.model_outputs(['{"answer":21,"reason":"first"}','{"answer":21,"reason":"second"}'])
+        self.host.request('api/schedules/run',dict(id='candy-plan',revision=self.host.request('api/bootstrap')['configRevision'],requestId='candy-plan-now'))
+        identity=self.host.request('api/jobs')['jobs'][0]['id']
+        report=self.finish_detection(identity)
+        self.assertEqual((report['source'],report['config']['detectionMethod'],report['testCount']),('schedule','candy',2))
+        self.assertEqual(report['verdict'],'no_match')
+        self.assertEqual(len(self.host.executions)-offset,2)
+        self.assertEqual(report['plan']['id'],'candy-plan')
+        self.assertEqual(self.host.request('api/bootstrap')['scheduleStates']['candy-plan']['nextDue'],
+                         before['candy-plan']['nextDue'])
+
+    def test_pelican_is_one_explicit_manual_diagnostic_with_persisted_html(self):
+        self.cycle_config(failureRetries=9,autoDisable=True,autoMoveGroup=True,targetGroupId='group-degraded',
+                          requestModel='gpt-6.3-astra',reasoningEffort='xhigh')
+        before=copy.deepcopy(self.cycle_rows()['acct-test'])
+        output='<html><style>@keyframes walk{to{transform:translateX(20px)}}svg{animation:walk 2s infinite}</style><svg><text>鹈鹕</text></svg></html>'
+        offset=self.model_outputs([output])
+        request=dict(accountIds=['acct-test'],requestId='pelican-static',method='pelican')
+        identity=self.host.request('api/submit',request)['submitted'][0]
+        report=self.finish_detection(identity)
+        self.assertEqual(report['config']['detectionMethod'],'pelican')
+        self.assertEqual(report['testCount'],1)
+        self.assertEqual(len(self.host.executions)-offset,1)
+        self.assertEqual(report['rounds'][0]['output'],output)
+        self.assertEqual(self.cycle_rows()['acct-test'],before)
+        self.assertEqual(self.host.move_calls+self.host.disable_calls,0)
+        self.cycle_restart()
+        persisted=self.host.request('api/report?id='+identity)
+        self.assertEqual(persisted['rounds'][0]['output'],output)
+        self.assertEqual(self.host.request('api/submit',request)['submitted'],[identity])
+        self.host.tick()
+        self.assertEqual(len(self.host.executions)-offset,1)
+
+    def test_explicit_manual_methods_validate_before_probe(self):
+        self.config()
+        before=copy.deepcopy(self.host.state)
+        for method in ['unknown','audio','top_p','',17]:
+            self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='invalid-method',method=method),ok=False)
+        self.assertFalse(self.host.executions or self.host.updates)
+        self.assertEqual(self.host.state,before)
+
+    def test_fingerprint_outer_normal_two_and_degraded_recovery_three_keep_internal_scoring(self):
+        self.cycle_config(dict(accountGroups={'acct-test':['group-normal-a','group-normal-b']}),
+                          fingerprintNormalTests=2,fingerprintRecoveryTests=3,challengesPerRound=1)
+        offset=self.model_outputs([model_reply(),model_reply()])
+        identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='fp-outer-two',method='fingerprint'))['submitted'][0]
+        report=self.finish_detection(identity);self.host.tick()
+        self.assertEqual((report['testCount'],report['verdict']),(2,'no_match'))
+        self.assertEqual(len(self.host.executions)-offset,2)
+        self.assertEqual(len(report['rounds']),2)
+        self.assertTrue(all(round.get('score') for round in report['rounds']))
+        self.assertEqual(sorted(self.host.memberships),['group-normal-a','group-normal-b'])
+        def degraded(state):
+            for (namespace,_),record in state.items():
+                if namespace=='cycle' and 'acct-test' in record['value']:
+                    record['value']['acct-test']['lastVerdict']='degraded'
+        self.cycle_restart(edit=degraded)
+        self.host.memberships=['group-degraded']
+        offset=self.model_outputs([model_reply(),model_reply(),model_reply()])
+        identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='fp-outer-three',method='fingerprint'))['submitted'][0]
+        report=self.finish_detection(identity);self.host.tick()
+        self.assertEqual((report['testCount'],report['verdict']),(3,'no_match'))
+        self.assertEqual(len(self.host.executions)-offset,3)
+        self.assertEqual(sorted(self.host.memberships),['group-normal-a','group-normal-b'])
+        self.assertEqual(self.cycle_rows()['acct-test']['lastVerdict'],'healthy')
+
+    def test_fingerprint_outer_only_valid_result_and_all_failed_preserve_cycle(self):
+        self.cycle_config(fingerprintNormalTests=2,fingerprintRecoveryTests=3,failureRetries=0)
+        offset=self.model_outputs([SimulatedFault('temporary failure'),model_reply()])
+        identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='fp-outer-only-valid',method='fingerprint'))['submitted'][0]
+        report=self.finish_detection(identity);self.host.tick()
+        self.assertEqual((report['testCount'],report['verdict']),(2,'no_match'))
+        self.assertEqual(len(self.host.executions)-offset,2)
+        before=copy.deepcopy(self.cycle_rows()['acct-test'])
+        moves=self.host.move_calls
+        offset=self.model_outputs([SimulatedFault('temporary failure'),SimulatedFault('temporary failure')])
+        identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='fp-outer-all-failed',method='fingerprint'))['submitted'][0]
+        report=self.finish_detection(identity);self.host.tick()
+        self.assertEqual(report['verdict'],'inconclusive')
+        self.assertEqual(len(self.host.executions)-offset,2)
+        after=self.cycle_rows()['acct-test']
+        self.assertEqual((after['lastVerdict'],after['lastResultAt']),(before['lastVerdict'],before['lastResultAt']))
+        self.assertEqual(self.host.move_calls,moves)
+        self.assertGreater(after['nextCheckAt'],int(time.time()*1000)+29*60000)
+
+    def test_outer_repeat_does_not_bypass_failed_pretest_group_or_user_cancel(self):
+        self.normal_group_setup()
+        self.config(fingerprintNormalTests=2,fingerprintRecoveryTests=3,moveBeforeDetection=True,
+                    pendingGroupId='pending',autoRestore=True,normalGroupId='group-test',autoDisable=True)
+        self.host.fail_move=True
+        identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='outer-pretest-failed',method='fingerprint'))['submitted'][0]
+        self.host.tick(3)
+        report=self.host.request('api/report?id='+identity)
+        self.assertEqual((report['status'],report['groupState']),('failed','none'))
+        self.assertIn('检测前移组失败',report['message'])
+        self.assertEqual(report['testCount'],2)
+        self.assertFalse(self.host.executions)
+        self.assertEqual(report.get('testResults',[]),[])
+        self.assertEqual(self.host.memberships,['group-test'])
+        self.assertEqual(self.host.disable_calls,0)
+        self.host.fail_move=False
+        self.host.request('api/retry-group',dict(id=identity),ok=False)
+        self.host.tick(3)
+        self.assertEqual(len(self.host.executions),0)
+        self.assertEqual(self.host.disable_calls,0)
+        self.config(moveBeforeDetection=False,autoRestore=False,autoDisable=False)
+        request=dict(accountIds=['acct-test'],requestId='outer-cancelled',method='fingerprint')
+        cancelled=self.host.request('api/submit',request)['submitted'][0]
+        self.host.request('api/cancel',dict(id=cancelled))
+        self.host.tick(3)
+        report=self.host.request('api/report?id='+cancelled)
+        self.assertEqual(report['status'],'cancelled')
+        self.assertEqual(report.get('testResults',[]),[])
+        self.assertFalse(self.host.executions)
+
+    def test_new_fingerprint_ignores_custom_degraded_list_unless_highest_is_luna(self):
+        self.config(degradedModels=['claude-haiku-4.5'],degradeRule='target_mismatch',
+                    requestModel='my-request',aliases={'my-request':'gpt-6-sol'},
+                    lowConfidencePercent=0,degradedPercent=0)
+        identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='only-luna-negative',method='fingerprint'))['submitted'][0]
+        report=self.finish_detection(identity)
+        self.assertEqual(report['rounds'][0]['score']['prediction'],'claude-haiku-4.5')
+        self.assertEqual(report['verdict'],'no_match')
+        self.assertEqual(report['config']['degradeRule'],'degraded_model')
+        self.assertEqual(report['config']['degradedModels'],['gpt-5.6-luna'])
+        saved=self.host.request('api/bootstrap')['config']
+        self.assertEqual((saved['degradeRule'],saved['degradedModels']),('target_mismatch',['claude-haiku-4.5']))
+
+    def test_fingerprint_target_moves_manual_and_schedule_even_with_legacy_switch_off(self):
+        self.confirmed_config(autoMoveGroup=False,targetGroupId='group-degraded')
+        identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='fp-target-old-switch',method='fingerprint'))['submitted'][0]
+        report=self.finish_detection(identity)
+        self.assertEqual((report['verdict'],report['groupState']),('degraded','moved'))
+        self.assertTrue(report['config']['autoMoveGroup'])
+        self.assertEqual(self.host.memberships,['group-degraded'])
+        self.host.memberships=['group-test']
+        plan=self.plan('fp-old-switch-plan','group-test')
+        self.config(schedules=[plan],autoMoveGroup=False,targetGroupId='group-degraded')
+        self.run_plan('fp-old-switch-plan')
+        identity=self.host.request('api/jobs')['jobs'][0]['id']
+        report=self.finish_detection(identity)
+        self.assertEqual((report['config']['detectionMethod'],report['verdict'],report['groupState']),
+                         ('fingerprint','degraded','moved'))
+        self.assertEqual(self.host.memberships,['group-degraded'])
+        moves=self.host.move_calls
+        self.config(schedules=[],targetGroupId='',autoMoveGroup=False)
+        identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='fp-no-target',method='fingerprint'))['submitted'][0]
+        report=self.finish_detection(identity)
+        self.assertEqual((report['verdict'],report['groupState']),('degraded','none'))
+        self.assertIn('未配置降智目标，未移组',report['message'])
+        self.assertEqual(self.host.move_calls,moves)
+
+    def test_recovery_count_uses_persisted_cycle_after_history_deleted_and_manual_candy(self):
+        self.cycle_config(dict(detectionMethod='candy'),candyNormalTests=2,candyRecoveryTests=3,
+                          fingerprintNormalTests=2,fingerprintRecoveryTests=3)
+        def degraded(state):
+            for (namespace,_),record in state.items():
+                if namespace=='cycle' and 'acct-test' in record['value']:
+                    row=record['value']['acct-test']
+                    row.update(lastVerdict='degraded',lastResultAt=int(time.time()*1000)-60000)
+        self.cycle_restart(edit=degraded)
+        self.host.memberships=['group-degraded']
+        before=copy.deepcopy(self.cycle_rows()['acct-test'])
+        for index,answer in enumerate([20,21]):
+            offset=self.model_outputs([json.dumps(dict(answer=answer,reason='manual diagnostic'))]*3)
+            identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='manual-state-'+str(index),method='candy'))['submitted'][0]
+            report=self.finish_detection(identity)
+            self.assertEqual(report['testCount'],3)
+            self.assertEqual(len(self.host.executions)-offset,3)
+            self.assertEqual(self.cycle_rows()['acct-test'],before)
+        self.host.request('api/delete',dict(ids=[row['id'] for row in self.host.request('api/jobs')['jobs']]))
+        self.assertEqual(self.host.request('api/jobs')['jobs'],[])
+        self.cycle_restart()
+        self.assertEqual(self.cycle_rows()['acct-test']['lastVerdict'],'degraded')
+        offset=self.model_outputs([model_reply()]*3)
+        identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='fp-after-deleted-history',method='fingerprint'))['submitted'][0]
+        report=self.finish_detection(identity);self.host.tick()
+        self.assertEqual((report['testCount'],report['verdict']),(3,'no_match'))
+        self.assertEqual(len(self.host.executions)-offset,3)
+        self.assertEqual(self.cycle_rows()['acct-test']['lastVerdict'],'healthy')
+        self.assertEqual(self.host.memberships,['group-fallback'])
+
+    def test_disabled_cycle_stale_verdict_does_not_override_newer_fingerprint_recovery_count(self):
+        self.cycle_config(fingerprintNormalTests=2,fingerprintRecoveryTests=3,
+                          targetGroupId='group-degraded',normalGroupId='group-test')
+        def healthy(state):
+            for (namespace,_),record in state.items():
+                if namespace=='cycle' and 'acct-test' in record['value']:
+                    record['value']['acct-test'].update(lastVerdict='healthy',lastResultAt=1)
+        self.cycle_restart(edit=healthy)
+        cfg=self.host.request('api/bootstrap')['config']
+        cfg['cycle']['enabled']=False
+        self.config(cycle=cfg['cycle'],aliases={},degradedModels=['gpt-5.6-luna'])
+        self.luna_bank()
+        identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='legacy-newer-degraded',method='fingerprint'))['submitted'][0]
+        report=self.finish_detection(identity)
+        self.assertEqual((report['testCount'],report['verdict']),(2,'degraded'))
+        self.assertEqual(self.host.memberships,['group-degraded'])
+        self.host.request('api/delete',dict(ids=[identity]))
+        offset=self.model_outputs([model_reply()]*3)
+        self.config(requestModel='my-luna',aliases={'my-luna':'gpt-5.6-luna'})
+        identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='legacy-recovery-three',method='fingerprint'))['submitted'][0]
+        report=self.finish_detection(identity)
+        self.assertEqual((report['testCount'],report['verdict']),(3,'no_match'))
+        self.assertEqual(len(self.host.executions)-offset,3)
+
+    def test_disabled_cycle_degraded_yields_to_newer_fingerprint_restore(self):
+        self.cycle_config(fingerprintNormalTests=2,fingerprintRecoveryTests=3,
+                          targetGroupId='group-degraded',normalGroupId='group-test')
+        def degraded(state):
+            for (namespace,_),record in state.items():
+                if namespace=='cycle' and 'acct-test' in record['value']:
+                    record['value']['acct-test'].update(lastVerdict='degraded',lastResultAt=1)
+        self.cycle_restart(edit=degraded)
+        cfg=self.host.request('api/bootstrap')['config']
+        cfg['cycle']['enabled']=False
+        self.config(cycle=cfg['cycle'],moveBeforeDetection=True,pendingGroupId='group-normal-a',
+                    autoRestore=True,normalGroupId='group-test')
+        self.host.memberships=['group-degraded']
+        offset=self.model_outputs([model_reply()]*3)
+        identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='closed-cycle-recovered',method='fingerprint'))['submitted'][0]
+        report=self.finish_detection(identity)
+        self.assertEqual((report['testCount'],report['verdict']),(3,'no_match'))
+        self.assertEqual(len(self.host.executions)-offset,3)
+        self.assertEqual(self.host.memberships,['group-test'])
+        offset=self.model_outputs([model_reply()]*2)
+        identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='closed-cycle-now-normal',method='fingerprint'))['submitted'][0]
+        report=self.finish_detection(identity)
+        self.assertEqual((report['testCount'],report['verdict']),(2,'no_match'))
+        self.assertEqual(len(self.host.executions)-offset,2)
+
+    def test_v103_config_cycle_and_queued_job_without_repeat_snapshot_keep_old_semantics(self):
+        saved=self.cycle_config(dict(accountGroups={'acct-test':['group-normal-a','group-normal-b']}),
+                                fingerprintNormalTests=2,fingerprintRecoveryTests=3)
+        identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='v103-queued'))['submitted'][0]
+        first_started=self.host.request('api/cycle')['firstEnabledAt']
+        old_due=self.cycle_rows()['acct-test']['nextCheckAt']
+        counts=['fingerprintNormalTests','fingerprintRecoveryTests','candyNormalTests','candyRecoveryTests']
+        def legacy(state):
+            for key in counts:state[('control','main')]['value']['config'].pop(key,None)
+            job=state[('jobs',identity)]['value']
+            job.pop('testCount',None)
+            job.pop('testResults',None)
+            for key in counts:job['config'].pop(key,None)
+            cycle=state[('control','main')]['value']['config']['cycle']
+            cycle.pop('detectionMethod',None)
+        self.cycle_restart(edit=legacy)
+        bootstrap=self.host.request('api/bootstrap')
+        self.assertEqual([bootstrap['config'][key] for key in counts],[2,3,2,3])
+        self.assertEqual(bootstrap['config']['requestModel'],saved['requestModel'])
+        self.assertEqual(bootstrap['config']['cycle']['accountGroups'],saved['cycle']['accountGroups'])
+        self.assertEqual(self.host.request('api/cycle')['firstEnabledAt'],first_started)
+        self.assertEqual(self.cycle_rows()['acct-test']['nextCheckAt'],old_due)
+        offset=self.model_outputs([model_reply()])
+        report=self.finish_detection(identity);self.host.tick()
+        self.assertEqual(report['verdict'],'no_match')
+        self.assertEqual(len(self.host.executions)-offset,1)
+        self.assertEqual(len(report['rounds']),1)
+        self.assertEqual(report['rounds'][0].get('method','fingerprint'),'fingerprint')
+
+    def test_legacy_manual_and_schedule_request_ids_replay_without_another_probe(self):
+        plan=self.plan('legacy-id-plan','group-test')
+        self.config(schedules=[plan],lowConfidencePercent=0,degradedPercent=100)
+        manual=self.submit()
+        self.finish_detection(manual)
+        self.run_plan('legacy-id-plan','saved-run-id')
+        scheduled=next(row['id'] for row in self.host.request('api/jobs')['jobs'] if row['source']=='schedule')
+        self.finish_detection(scheduled)
+        self.host.close()
+        snapshot=copy.deepcopy(self.host.state)
+        schedule_request='now-legacy-id-plan-'+hashlib.sha256(b'saved-run-id').hexdigest()[:32]
+        for source_aware in [False,True]:
+            with self.subTest(source_aware=source_aware):
+                state=copy.deepcopy(snapshot)
+                expected={}
+                for source,previous,request in [('manual',manual,'submit-one'),('schedule',scheduled,schedule_request)]:
+                    token=f'{source}:{request}:acct-test' if source_aware else f'{request}:acct-test'
+                    identity='j-'+hashlib.sha256(token.encode()).hexdigest()[:32]
+                    record=state.pop(('jobs',previous))
+                    record['value']['id']=identity
+                    record['value'].pop('testCount',None)
+                    record['value'].pop('testResults',None)
+                    state[('jobs',identity)]=record
+                    control=state[('control','main')]['value']
+                    control['jobIds']=[identity if value==previous else value for value in control['jobIds']]
+                    expected[source]=identity
+                self.host=Host(state=state);self.addCleanup(self.host.close)
+                self.assertEqual(self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='submit-one',method='fingerprint'))['submitted'],
+                                 [expected['manual']])
+                self.assertEqual(self.run_plan('legacy-id-plan','saved-run-id')['submitted'],1)
+                self.host.tick()
+                self.assertEqual({row['id'] for row in self.host.request('api/jobs')['jobs']},set(expected.values()))
+                self.assertFalse(self.host.executions)
+                self.host.close()
 
     def test_cycle_status_is_read_only_and_config_validates(self):
         before=copy.deepcopy(self.host.state)
@@ -551,7 +1031,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.host.disable_calls,0)
         self.host.tick()
         self.assertEqual(len(self.host.executions),1)
-        model=json.loads(self.host.bank)['models'][0]['id']
+        model='gpt-5.6-luna'
         self.config(aliases={'cycle-fingerprint-model':model},degradedModels=[model])
         self.cycle_restart(['acct-test'])
         self.host.tick(2)
@@ -594,6 +1074,8 @@ class Integration(unittest.TestCase):
         self.cycle_restart(['acct-test']);self.host.fail_move=True;self.host.tick(2)
         row=self.cycle_rows()['acct-test'];identity=row['jobId']
         self.assertIsNotNone(identity)
+        self.assertEqual(row['lastVerdict'],'unknown')
+        self.assertIsNone(row['lastResultAt'])
         self.host.request('api/delete',dict(id=identity),ok=False)
         self.assertEqual(len(self.host.executions),1)
         self.cycle_restart();self.host.fail_move=False
@@ -602,6 +1084,39 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.host.memberships,['group-normal-a'])
         self.assertEqual(len(self.host.executions),1)
         self.assertEqual(self.cycle_rows()['acct-test']['lastVerdict'],'healthy')
+
+    def test_cycle_identity_change_before_restore_preserves_previous_confirmed_degradation(self):
+        self.cycle_config(dict(accountGroups={'acct-test':['group-normal-a']}))
+        def degraded(state):
+            for (namespace,_),record in state.items():
+                if namespace=='cycle' and 'acct-test' in record['value']:
+                    record['value']['acct-test'].update(lastVerdict='degraded',lastResultAt=12345)
+        self.cycle_restart(edit=degraded)
+        self.host.memberships=['group-degraded']
+        before=copy.deepcopy(self.cycle_rows()['acct-test'])
+        identity=self.host.request('api/submit',dict(accountIds=['acct-test'],
+            requestId='identity-before-cycle-restore',method='fingerprint'))['submitted'][0]
+        original=self.host.callback
+        changed=[]
+        def callback(method,params,body):
+            if (method=='host.state.put' and params['namespace']=='jobs'
+                    and params['value'].get('id')==identity and params['value'].get('groupState')=='attempting'):
+                changed.append(True)
+                self.host.identity='replacement-before-restore'
+            return original(method,params,body)
+        self.host.callback=callback
+        report=self.finish_detection(identity)
+        self.host.tick()
+        report=self.host.request('api/report?id='+identity)
+        self.assertTrue(changed)
+        self.assertEqual((report['status'],report['verdict'],report['groupState']),('completed','no_match','failed'))
+        self.assertEqual(self.host.memberships,['group-degraded'])
+        self.assertEqual(self.host.move_calls,0)
+        self.assertEqual(len(self.host.executions),1)
+        after=self.cycle_rows()['acct-test']
+        self.assertEqual((after['lastVerdict'],after['lastResultAt']),(before['lastVerdict'],before['lastResultAt']))
+        self.assertEqual(after['jobId'],identity)
+        self.assertTrue(after['error'])
 
     def test_cycle_lost_settlement_ack_does_not_advance_clock_again(self):
         self.cycle_config()
@@ -650,7 +1165,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.cycle_rows()['acct-test']['nextCheckAt'],before)
 
     def test_cycle_manual_first_check_bypasses_wait_and_replays_after_restart(self):
-        model=json.loads(self.host.bank)['models'][0]['id']
+        model='gpt-5.6-luna'
         self.cycle_config(dict(accountGroups={'acct-test':['group-normal-a','group-normal-b']}),
                           requestModel='gpt-6.3-astra',reasoningEffort='xhigh',aliases={'gpt-6.3-astra':model})
         before=self.cycle_rows()['acct-test']['nextCheckAt']
@@ -750,7 +1265,7 @@ class Integration(unittest.TestCase):
         self.assertGreaterEqual(row['nextCheckAt'],first_due)
         self.assertEqual(self.host.move_calls,1)
         self.assertEqual(self.host.memberships,['group-degraded'])
-        model=json.loads(self.host.bank)['models'][0]['id']
+        model='gpt-5.6-luna'
         self.config(aliases={'cycle-fingerprint-model':model},degradedModels=[model])
         recovered=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='recovered-early'))['submitted']
         self.assertEqual(len(recovered),1)
@@ -1213,7 +1728,7 @@ class Integration(unittest.TestCase):
         for disable,move in [(False,False),(True,False),(False,True),(True,True)]:
             with self.subTest(disable=disable,move=move):
                 if self.host.executions:self.host.close();self.host=Host();self.addCleanup(self.host.close)
-                self.confirmed_config(autoDisable=disable,autoMoveGroup=move,targetGroupId='group-degraded')
+                self.confirmed_config(autoDisable=disable,autoMoveGroup=move,targetGroupId='group-degraded' if move else '')
                 identity=self.submit();self.host.tick()
                 before=self.host.request('api/report?id='+identity)
                 self.assertEqual(before['verdict'],'degraded');self.assertEqual(len(before['rounds']),1)
@@ -2055,11 +2570,10 @@ class Integration(unittest.TestCase):
         self.assertEqual(report['rounds'][0]['topP'],1)
         self.assertEqual(len(self.host.executions),3)
 
-    def test_plan_top_p_confirmation_retries_failed_stream(self):
-        plan=self.plan('check','group-test')
-        self.config(schedules=[plan],detectionMethod='audio',confirmationMethod='top_p',
+    def test_legacy_manual_top_p_confirmation_retries_failed_stream(self):
+        self.config(detectionMethod='audio',confirmationMethod='top_p',
                     failureRetries=1,autoMoveGroup=True,targetGroupId='group-degraded')
-        self.assertEqual(self.run_plan('check')['submitted'],1)
+        self.submit()
         original=self.host.callback
         def callback(method,p,body):
             if method!='host.model.stream_read':return original(method,p,body)
@@ -3248,16 +3762,11 @@ class Integration(unittest.TestCase):
         self.normal_group_setup()
         plan=self.plan('recovery','group-degraded')
         self.config(schedules=[plan],moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True,detectionMethod='audio',normalGroupIds=['group-test','group-extra']);self.host.memberships=['group-degraded']
-        original=self.host.callback
-        def callback(method,p,body):
-            if method=='host.model.stream_read':
-                return model_events({'type':'error','error':{'code':'audio_too_short'}},end=True)
-            return original(method,p,body)
-        self.host.callback=callback
         self.assertEqual(self.run_plan('recovery')['submitted'],1)
         self.host.tick(2)
         self.assertEqual(self.memberships(),['group-extra','group-test'])
         self.assertEqual(self.host.request('api/jobs')['jobs'][0]['groupState'],'moved')
+        self.assertEqual(self.host.request('api/jobs')['jobs'][0]['detectionMethod'],'fingerprint')
 
     def test_manual_job_snapshot_omits_normal_group_list_and_downgrade_keeps_one(self):
         self.normal_group_setup();self.config(normalGroupIds=['group-test','group-extra'])
@@ -3295,14 +3804,15 @@ class Integration(unittest.TestCase):
         identity=self.submit();self.host.tick()
         report=self.host.request('api/report?id='+identity)
         top=report['rounds'][0]['score']['prediction']
-        self.assertEqual(report['verdict'],'no_match' if top=='gpt-6-sol' else 'degraded',top)
-        self.assertEqual(report['config']['degradeRule'],'target_mismatch')
+        self.assertEqual(report['verdict'],'degraded' if top=='gpt-5.6-luna' else 'no_match',top)
+        self.assertEqual(report['config']['degradeRule'],'degraded_model')
+        self.assertEqual(report['config']['degradedModels'],['gpt-5.6-luna'])
+        self.assertEqual(self.host.request('api/bootstrap')['config']['degradeRule'],'target_mismatch')
     def test_identity_change_stops_samples(self):
         self.config(autoDisable=True,lowConfidencePercent=100,degradedPercent=100);identity=self.submit();self.host.tick();self.host.identity='changed';self.host.tick()
         self.assertEqual(self.host.request('api/report?id='+identity)['status'],'failed');self.assertEqual(len(self.host.executions),1);self.assertEqual(self.host.disable_calls,0)
     def test_three_round_confirmation_and_disable_retry(self):
-        models=[m['id'] for m in json.loads(self.host.bank)['models']]
-        self.config(autoDisable=True,degradedModels=models,lowConfidencePercent=0,degradedPercent=0,confirmationRounds=3)
+        self.confirmed_config(autoDisable=True,confirmationRounds=3)
         identity=self.submit();self.host.tick(2);self.host.fail_disable=True;self.host.tick()
         report=self.host.request('api/report?id='+identity)
         self.assertEqual(report['verdict'],'degraded');self.assertEqual(len(report['rounds']),3);self.assertEqual(self.host.disable_calls,0)
@@ -3336,10 +3846,9 @@ class Integration(unittest.TestCase):
         self.assertEqual(status['jobs'][0]['plan']['id'],'high')
         self.assertEqual(status['scheduleStates']['low']['overlap'],1)
         self.assertEqual(status['scheduleStates']['high']['submitted'],1)
-        self.assertEqual(self.host.executions[0][0]['model'],'gpt-6.3-astra')
-        audio_url=self.host.executions[0][1]['input'][0]['content'][0]['audio_url']
-        with wave.open(io.BytesIO(base64.b64decode(audio_url.split(',',1)[1]))) as clip:
-            self.assertEqual(clip.getparams()[:4],(1,1,8000,80))
+        self.assertEqual(self.host.executions[0][0]['model'],'gpt-6.1-sol')
+        self.assertEqual(status['jobs'][0]['detectionMethod'],'fingerprint')
+        self.assertNotIn('input_audio',json.dumps(self.host.executions[0][1]))
         due=status['scheduleStates']['high']['nextDue']
         low['schedule']['intervalMinutes']=120
         high['name']='renamed'
@@ -3391,14 +3900,9 @@ class Integration(unittest.TestCase):
         plan=self.plan('check','group-test')
         self.config(schedules=[plan],detectionMethod='audio',normalGroupId='group-degraded',failureRetries=0)
         self.run_plan('check')
-        original=self.host.callback
-        def callback(method,p,body):
-            if method=='host.model.stream_read':
-                return model_events({'type':'error','error':{'code':'audio_too_short'}},end=True)
-            return original(method,p,body)
-        self.host.callback=callback
         self.host.tick()
         self.assertEqual(self.host.request('api/jobs')['jobs'][0]['verdict'],'no_match')
+        self.assertEqual(self.host.request('api/jobs')['jobs'][0]['detectionMethod'],'fingerprint')
         self.normal_group_setup()
         self.config(schedules=[plan],moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True)
         self.host.fail_model=True
@@ -3413,20 +3917,15 @@ class Integration(unittest.TestCase):
         normal['schedule']['intervalMinutes']=60
         recovery=self.plan('recovery','group-degraded')
         self.normal_group_setup()
-        self.config(schedules=[normal,recovery],moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True,detectionMethod='audio',autoMoveGroup=True,targetGroupId='group-degraded',normalGroupId='group-test')
+        self.confirmed_config(schedules=[normal,recovery],moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True,
+                              autoMoveGroup=True,targetGroupId='group-degraded',normalGroupId='group-test')
         due=self.host.request('api/jobs')['nextDue']
-        original=self.host.callback
-        def callback(method,p,body):
-            if method!='host.model.stream_read':return original(method,p,body)
-            if len(self.host.executions)==1:
-                return model_events({'type':'response.failed','response':{'error':{'message':'Audio input is not supported by this model.','code':'invalid_value','param':'input','type':'invalid_request_error'}}},end=True)
-            return model_events({'type':'error','error':{'code':'audio_too_short'}},end=True)
-        self.host.callback=callback
         self.assertEqual(self.run_plan('normal')['submitted'],1)
         self.assertEqual(self.run_plan('normal','other')['busy'],1)
         self.host.tick(2)
         self.assertEqual(self.host.memberships,['group-degraded'])
         self.assertEqual(self.run_plan('normal','again')['matched'],0)
+        self.config(requestModel='my-luna',aliases={'my-luna':'gpt-5.6-luna'})
         self.assertEqual(self.run_plan('recovery')['submitted'],1)
         self.host.tick(2)
         self.assertEqual(self.host.memberships,['group-test'])
@@ -3515,7 +4014,8 @@ class Integration(unittest.TestCase):
         def callback(method,p,body):
             if method=='host.model.stream_read':
                 self.assertEqual(self.host.memberships,['pending'])
-                return model_events({'type':'response.completed','response':{'top_p':1}},end=True)
+                return model_events({'type':'response.completed','response':{'top_p':1,'output':[
+                    {'content':[{'type':'output_text','text':model_reply()}]}]}},end=True)
             return original(method,p,body)
         self.host.callback=callback
         for source in ('manual','schedule','passive','error_code'):
@@ -3603,10 +4103,20 @@ class Integration(unittest.TestCase):
         job=self.run_restore_check(lambda: setattr(self.host,'ignore_move',True))
         self.assertEqual(job['groupState'],'failed')
         self.assertEqual(self.host.memberships,['pending'])
+        self.config(candyNormalTests=1,candyRecoveryTests=1)
+        for method,output in [('candy','{"answer":21,"reason":"diagnostic"}'),
+                              ('pelican','<svg><text>诊断预览</text></svg>')]:
+            self.model_outputs([output])
+            identity=self.host.request('api/submit',dict(accountIds=['acct-test'],
+                requestId='while-restore-failed-'+method,method=method))['submitted'][0]
+            self.finish_detection(identity)
+            self.assertEqual(self.host.memberships,['pending'])
+            self.assertEqual(self.host.request('api/report?id='+job['id'])['groupState'],'failed')
+        probes=len(self.host.executions)
         self.host.ignore_move=False
         self.host.request('api/retry-group',{'id':job['id']})
         self.assertEqual(self.host.memberships,['group-test'])
-        self.assertEqual(len(self.host.executions),1)
+        self.assertEqual(len(self.host.executions),probes)
     def test_request_log_restore_validation(self):
         b=self.host.request('api/bootstrap')
         self.assertFalse(b['config'].get('autoRestore'))
@@ -3859,7 +4369,8 @@ class Integration(unittest.TestCase):
         original=self.host.callback
         def callback(method,p,body):
             if method=='host.model.stream_read':
-                return model_events({'type':'response.completed','response':{'top_p':0.98}},end=True)
+                return model_events({'type':'response.completed','response':{'top_p':0.98,'output':[
+                    {'content':[{'type':'output_text','text':model_reply()}]}]}},end=True)
             return original(method,p,body)
         self.host.callback=callback
         self.host.tick(2)
@@ -3897,7 +4408,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.run_plan('old')['submitted'],1)
         job=self.host.request('api/jobs')['jobs'][0]
         snapshot=self.host.request('api/report?id='+job['id'])['config']
-        self.assertEqual(snapshot['detectionMethod'],'top_p')
+        self.assertEqual(snapshot['detectionMethod'],'fingerprint')
         self.assertFalse(snapshot['autoMoveGroup'])
         self.config(reviewScheduleActions=False)
         self.assertNotIn('reviewScheduleActions',self.host.request('api/bootstrap')['config'])

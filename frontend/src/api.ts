@@ -1,4 +1,4 @@
-import type { PassiveStatus, Account, Banks, Config, CycleStatus, ErrorTrigger, Group, Job, Report, ScheduleState, ScheduleStates } from './types'
+import type { PassiveStatus, Account, Banks, Config, CycleStatus, ErrorTrigger, Group, Job, ManualDetectionMethod, Report, ScheduleState, ScheduleStates } from './types'
 
 export class HostTimeout extends Error {}
 export interface AccountCursor { sync: string; refresh?: boolean; rows: Account[]; offset: number; limit: 50 | 10 }
@@ -87,7 +87,7 @@ export const api = {
   previewConfig: (config: unknown) => request<{ config: Config }>('POST', 'api/config/preview', { config }),
   runPlan: (id:string, revision:number, requestId:string) => request<ScheduleState>('POST','api/schedules/run',{id,revision,requestId}),
   downgrade: (revision:number) => request<Banks>('POST','api/banks/downgrade',{revision,confirm:'2.2.1'}),
-  submit: (accountIds: string[], requestId: string) => request<{ submitted: string[] }>('POST', 'api/submit', { accountIds, requestId }),
+  submit: (accountIds: string[], requestId: string, method: ManualDetectionMethod = 'fingerprint') => request<{ submitted: string[] }>('POST', 'api/submit', { accountIds, requestId, method }),
   dispatch: () => request<{ ok: boolean }>('POST', 'api/dispatch', {}),
   cancel: (id?: string, source?: 'manual' | 'schedule' | 'cycle' | 'error_code' | 'passive') => request('POST', 'api/cancel', { id, source }),
   delete: (id: string) => request('POST', 'api/delete', { id }),
@@ -101,6 +101,6 @@ export const api = {
 export const date = (value: number | string | null | undefined) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—'
 export const percent = (n: number | null | undefined) => n == null ? '—' : `${(n * 100).toFixed(1)}%`
 export const active = (job?: Job) => !!job && ['queued', 'running'].includes(job.status)
-export const verdict = (s: string) => ({ degraded: '确认降智', suspected: '疑似降智', low_confidence: '低置信度复测', inconclusive: '证据不足', no_match: '未降智', queued: '排队中', running: '检测中', failed: '检测失败', interrupted: '已中断', cancelled: '已取消', completed: '已完成' }[s] || s || '尚未检测')
+export const verdict = (s: string) => ({ generated: '已生成，待人工查看', degraded: '确认降智', suspected: '疑似降智', low_confidence: '低置信度复测', inconclusive: '证据不足', no_match: '未降智', queued: '排队中', running: '检测中', failed: '检测失败', interrupted: '已中断', cancelled: '已取消', completed: '已完成' }[s] || s || '尚未检测')
 export const statusLabels: Record<string, string> = { normal: '正常', error: '异常', quota_paused: '额度暂停', quota_exhausted: '额度耗尽', rate_limited: '限流' }
 export const status = (a: Account) => !a.enabled ? '已停用' : (statusLabels[a.status] || a.status)

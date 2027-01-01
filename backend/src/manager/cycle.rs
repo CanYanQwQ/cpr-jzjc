@@ -661,13 +661,6 @@ impl Manager {
                     .saturating_add(u64::from(current.config.retry_delay_seconds.max(30)) * 1000);
                 let mut record = self.cycle_store.get(&job.account_id).unwrap().clone();
                 record.error = Some(error.message);
-                record.last_verdict = if job.verdict == "degraded" {
-                    "degraded"
-                } else {
-                    "healthy"
-                }
-                .into();
-                record.last_result_at = job.finished_at;
                 self.cycle_store.put(job.account_id, record);
                 self.save_cycle(host).await?;
                 self.save_job(host, index).await

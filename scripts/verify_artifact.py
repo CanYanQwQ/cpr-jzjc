@@ -68,7 +68,9 @@ with tempfile.TemporaryDirectory(prefix='modeltrace-package-check-') as director
         management=json.loads(body)
         assert [page['entry'] for page in management['pages']]==['web/index.html']
         assert all(resource['path'] in manifest['resources'] for resource in management['resources'])
-        b=host.request('api/bootstrap');host_models=b['banks']['active']['models'];config=b['config'];config.update(keyId='key-test',lowConfidencePercent=0,degradedPercent=100,retryDelaySeconds=0)
+        b=host.request('api/bootstrap');host_models=b['banks']['active']['models'];config=b['config'];config.update(
+            keyId='key-test',detectionMethod='fingerprint',fingerprintNormalTests=1,fingerprintRecoveryTests=1,
+            lowConfidencePercent=0,degradedPercent=100,retryDelaySeconds=0)
         host.request('api/config',{'config':config,'revision':b['configRevision']})
         job=host.request('api/submit',{'accountIds':['acct-test'],'requestId':'artifact-runtime-check'})['submitted'][0]
         host.tick(2)

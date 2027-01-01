@@ -48,6 +48,8 @@ fn validate_scope(label: &str, plans: &[String], groups: &[String]) -> Result<()
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Schedule {
     pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detection_method: Option<DetectionMethod>,
     pub kind: String,
     pub interval_minutes: u32,
     pub time: String,
@@ -74,6 +76,7 @@ impl Default for Schedule {
     fn default() -> Self {
         Self {
             enabled: false,
+            detection_method: None,
             kind: "interval".into(),
             interval_minutes: 1440,
             time: "03:00".into(),
@@ -109,6 +112,10 @@ pub enum DetectionMethod {
     /// Use lm-detector challenge responses and the active fingerprint bank.
     #[default]
     Fingerprint,
+    /// Judge the fixed candy problem using a complete structured response.
+    Candy,
+    /// Manual HTML generation for visual inspection only.
+    Pelican,
     /// Check audio support on the fixed Astra model.
     Audio,
     /// Read the upstream sampling value from a dedicated Astra text request.
@@ -121,8 +128,24 @@ impl DetectionMethod {
     pub fn label(self) -> &'static str {
         match self {
             Self::Fingerprint => "指纹检测",
+            Self::Candy => "糖果测试",
+            Self::Pelican => "鹈鹕测试",
             Self::Audio => "音频检测",
             Self::TopP => "top_p 检测",
+        }
+    }
+
+    pub fn automatic(self) -> bool {
+        matches!(self, Self::Fingerprint | Self::Candy)
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Fingerprint => "fingerprint",
+            Self::Candy => "candy",
+            Self::Pelican => "pelican",
+            Self::Audio => "audio",
+            Self::TopP => "top_p",
         }
     }
 }
@@ -132,6 +155,14 @@ impl DetectionMethod {
 pub struct Config {
     #[serde(flatten)]
     pub detection: DetectionConfig,
+    #[serde(default = "default_normal_tests")]
+    pub fingerprint_normal_tests: u32,
+    #[serde(default = "default_recovery_tests")]
+    pub fingerprint_recovery_tests: u32,
+    #[serde(default = "default_normal_tests")]
+    pub candy_normal_tests: u32,
+    #[serde(default = "default_recovery_tests")]
+    pub candy_recovery_tests: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cycle: Option<CycleConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -178,6 +209,7 @@ pub struct Config {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct CycleConfig {
     pub enabled: bool,
+    pub detection_method: DetectionMethod,
     pub initial_delay_minutes: u32,
     pub normal_interval_minutes: u32,
     pub degraded_interval_minutes: u32,
@@ -192,6 +224,7 @@ impl Default for CycleConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            detection_method: DetectionMethod::Fingerprint,
             initial_delay_minutes: 30,
             normal_interval_minutes: 30,
             degraded_interval_minutes: 2880,
@@ -218,6 +251,9 @@ impl CycleConfig {
     }
 
     fn validate(&self) -> Result<(), String> {
+        if !self.detection_method.automatic() {
+            return Err("自动循环仅支持指纹检测或糖果测试".into());
+        }
         if [
             self.initial_delay_minutes,
             self.normal_interval_minutes,
@@ -346,6 +382,12 @@ pub struct DetectionConfig {
 fn default_challenges_per_round() -> u32 {
     1
 }
+fn default_normal_tests() -> u32 {
+    2
+}
+fn default_recovery_tests() -> u32 {
+    3
+}
 fn default_max_concurrency() -> u32 {
     4
 }
@@ -393,6 +435,15 @@ impl Default for DetectionConfig {
     }
 }
 impl DetectionConfig {
+    /// New fingerprint jobs always use the author's Luna-only rule. Stored
+    /// snapshots and the scoring kernel retain their historical interpretation.
+    pub fn normalize_fingerprint_rule(&mut self) {
+        if self.uses_fingerprint() {
+            self.degrade_rule = DegradeRule::DegradedModel;
+            self.degraded_models = vec!["gpt-5.6-luna".into()];
+        }
+    }
+
     pub fn methods(&self) -> &[DetectionMethod] {
         if self.detection_methods.is_empty() {
             std::slice::from_ref(&self.detection_method)
@@ -485,6 +536,10 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             detection: DetectionConfig::default(),
+            fingerprint_normal_tests: default_normal_tests(),
+            fingerprint_recovery_tests: default_recovery_tests(),
+            candy_normal_tests: default_normal_tests(),
+            candy_recovery_tests: default_recovery_tests(),
             cycle: None,
             schedules: vec![],
             review_schedule_actions: false,
@@ -611,13 +666,47 @@ impl Config {
         }
     }
     pub fn validate(&self, model_ids: &[String]) -> Result<(), String> {
+        if self
+            .detection_methods
+            .iter()
+            .chain(self.confirmation_method.iter())
+            .any(|method| matches!(method, DetectionMethod::Candy | DetectionMethod::Pelican))
+            || matches!(
+                self.detection_method,
+                DetectionMethod::Candy | DetectionMethod::Pelican
+            ) && (!self.detection_methods.is_empty() || self.confirmation_method.is_some())
+        {
+            return Err("糖果和鹈鹕须作为独立测试方法，不能加入组合检测或复检".into());
+        }
+        if [
+            self.fingerprint_normal_tests,
+            self.fingerprint_recovery_tests,
+            self.candy_normal_tests,
+            self.candy_recovery_tests,
+        ]
+        .iter()
+        .any(|count| !(1..=10).contains(count))
+        {
+            return Err("指纹和糖果的正常、恢复测试次数须为 1–10".into());
+        }
+        if std::iter::once(&self.schedule)
+            .chain(self.schedules.iter().map(|plan| &plan.schedule))
+            .any(|schedule| {
+                schedule
+                    .detection_method
+                    .is_some_and(|method| !method.automatic())
+            })
+        {
+            return Err("定时计划仅支持指纹检测或糖果测试".into());
+        }
         if let Some(cycle) = &self.cycle {
             cycle.validate()?;
             if cycle.enabled {
                 let mut fingerprint = self.clone();
-                fingerprint.detection_method = DetectionMethod::Fingerprint;
+                fingerprint.detection_method = cycle.detection_method;
                 fingerprint.detection_methods.clear();
                 fingerprint.confirmation_method = None;
+                fingerprint.detection.normalize_fingerprint_rule();
                 fingerprint.auto_disable = false;
                 fingerprint.auto_move_group = false;
                 fingerprint.auto_restore = false;
@@ -819,6 +908,9 @@ impl Config {
         Ok(())
     }
     fn validate_schedule(&self, s: &Schedule) -> Result<(), String> {
+        if s.detection_method.is_some_and(|method| !method.automatic()) {
+            return Err("定时计划仅支持指纹检测或糖果测试".into());
+        }
         if !["interval", "daily"].contains(&s.kind.as_str())
             || !["filter", "ids"].contains(&s.scope.as_str())
             || !(1..=43200).contains(&s.interval_minutes)
@@ -1016,6 +1108,14 @@ pub struct Round {
     pub number: u32,
     pub verdict: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioSignal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<DetectionMethod>,
@@ -1043,7 +1143,7 @@ pub struct ProbeFailure {
     pub retry_after_ms: Option<u64>,
     pub http_status: Option<u16>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeDiagnostics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1123,6 +1223,10 @@ pub struct Job {
     pub engine_commit: String,
     pub identity: Option<Identity>,
     pub rounds: Vec<Round>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_results: Vec<TestResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub method_results: Vec<MethodResult>,
     pub samples: Vec<Sample>,
@@ -1149,6 +1253,16 @@ pub struct Job {
     /// Log entry or passive observation that enqueued this job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<TriggerSource>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestResult {
+    pub index: u32,
+    pub verdict: String,
+    pub finished_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1227,6 +1341,103 @@ fn no_action() -> String {
     "none".into()
 }
 impl Job {
+    pub fn test_index(&self) -> Option<u32> {
+        self.test_count.map(|_| self.test_results.len() as u32 + 1)
+    }
+
+    /// Fold one complete inner fingerprint test or one Candy request into the
+    /// outer batch. The same state write saves both the child result and reset,
+    /// so reloads cannot repeat a completed child or apply an early action.
+    pub fn settle_test_batch(&mut self) {
+        if self.config.detection_method == DetectionMethod::Pelican {
+            return;
+        }
+        let Some(count) = self.test_count else {
+            return;
+        };
+        if self.test_results.len() >= count as usize {
+            return;
+        }
+        if !matches!(self.status.as_str(), "completed" | "failed") {
+            return;
+        }
+        self.disable_state = no_action();
+        self.disable_error = None;
+        self.group_state = no_action();
+        self.group_error = None;
+        if self.status == "failed"
+            && self.attempts.last().is_some_and(|attempt| {
+                attempt
+                    .diagnostics
+                    .as_ref()
+                    .is_some_and(|diagnostics| diagnostics.kind == "persistence_limit")
+            })
+        {
+            // A storage limit aborts the whole batch; earlier votes cannot
+            // turn an incomplete batch into an account action.
+            return;
+        }
+        self.test_results.push(TestResult {
+            index: self.test_results.len() as u32 + 1,
+            verdict: self.verdict.clone(),
+            finished_at: self.finished_at.unwrap_or(self.created_at),
+            error: (self.status == "failed").then(|| self.message.clone()),
+        });
+        if self.test_results.len() < count as usize {
+            self.status = "running".into();
+            self.verdict.clear();
+            self.message = format!(
+                "已完成 {}/{} 次测试，等待下一次{}",
+                self.test_results.len(),
+                count,
+                self.config.detection_method.label()
+            );
+            self.finished_at = None;
+            self.next_at = 0;
+            self.samples.clear();
+            self.challenges.clear();
+            self.round_attempts = 0;
+            self.consecutive = 0;
+            self.low_retries_used = 0;
+            self.method_results.clear();
+            return;
+        }
+        let degraded = self
+            .test_results
+            .iter()
+            .any(|result| result.verdict == "degraded");
+        let healthy = self
+            .test_results
+            .iter()
+            .any(|result| result.verdict == "no_match");
+        self.verdict = if degraded {
+            "degraded"
+        } else if healthy {
+            "no_match"
+        } else {
+            "inconclusive"
+        }
+        .into();
+        self.status = if self.test_results.iter().all(|result| result.error.is_some()) {
+            "failed"
+        } else {
+            "completed"
+        }
+        .into();
+        if count > 1 {
+            self.message = match self.verdict.as_str() {
+                "degraded" => format!("{count} 次测试已完成，至少一次确认降智"),
+                "no_match" => format!("{count} 次测试已完成，有效结果均未降智"),
+                _ => format!("{count} 次测试均未得到有效结论，保留此前状态"),
+            };
+        }
+        self.arm_detection_actions();
+        if self.status == "failed" && self.can_disable() {
+            self.disable_state = "pending".into();
+            self.action_message();
+        }
+    }
+
     pub fn cycle_unsettled(&self) -> bool {
         self.cycle.as_ref().is_some_and(|cycle| !cycle.settled)
     }
@@ -1319,6 +1530,20 @@ impl Job {
     }
 
     pub fn can_disable(&self) -> bool {
+        if self.source == "manual"
+            && matches!(
+                self.config.detection_method,
+                DetectionMethod::Candy | DetectionMethod::Pelican
+            )
+        {
+            return false;
+        }
+        if self
+            .test_count
+            .is_some_and(|count| self.test_results.len() < count as usize)
+        {
+            return false;
+        }
         self.verdict == "degraded"
             || (self.status == "failed"
                 && matches!(
@@ -1385,6 +1610,15 @@ impl Job {
                 _ => {}
             }
         }
+        if self.test_count.is_some()
+            && self.verdict == "degraded"
+            && self.cycle.is_none()
+            && (self.config.detection_method == DetectionMethod::Fingerprint
+                || self.config.detection_method == DetectionMethod::Candy && self.source != "manual")
+            && self.config.target_group_id.is_empty()
+        {
+            parts.push("未配置降智目标，未移组".into());
+        }
         self.message = parts.join("；");
     }
     pub fn active(&self) -> bool {
@@ -1409,14 +1643,35 @@ impl Job {
     }
     pub fn finish_detection(&mut self, verdict: &str, message: impl Into<String>, now: u64) {
         self.finish("completed", verdict, message, now);
-        if verdict == "degraded" {
+        if self.test_count.is_none() {
+            self.arm_detection_actions();
+        }
+    }
+
+    fn arm_detection_actions(&mut self) {
+        if self.status != "completed" {
+            return;
+        }
+        if self.verdict == "degraded" {
             if self.config.auto_disable {
                 self.disable_state = "pending".into();
             }
             if self.config.auto_move_group {
                 self.group_state = "pending".into();
             }
-            self.action_message();
+            if self.actions_pending() || self.test_count.is_none() {
+                self.action_message();
+            }
+            if self.test_count.is_some()
+                && self.cycle.is_none()
+                && (self.config.detection_method == DetectionMethod::Fingerprint
+                    || self.config.detection_method == DetectionMethod::Candy
+                        && self.source != "manual")
+                && self.config.target_group_id.is_empty()
+                && !self.message.contains("未配置降智目标")
+            {
+                self.message.push_str("；未配置降智目标，未移组");
+            }
         } else if self.should_restore_group() {
             self.group_state = "pending".into();
             self.action_message();
@@ -1792,5 +2047,144 @@ mod tests {
                 .unwrap()
                 .skip_detect_confirm
         );
+    }
+
+    #[test]
+    fn repeat_defaults_and_old_job_snapshots_remain_compatible() {
+        let config: Config = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(config.fingerprint_normal_tests, 2);
+        assert_eq!(config.fingerprint_recovery_tests, 3);
+        assert_eq!(config.candy_normal_tests, 2);
+        assert_eq!(config.candy_recovery_tests, 3);
+        let old = job();
+        assert!(old.test_count.is_none());
+        assert!(old.test_results.is_empty());
+        assert!(
+            serde_json::to_value(old)
+                .unwrap()
+                .get("testCount")
+                .is_none()
+        );
+        let cycle: CycleConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(cycle.detection_method, DetectionMethod::Fingerprint);
+        assert!(Schedule::default().detection_method.is_none());
+    }
+
+    #[test]
+    fn new_fingerprint_snapshots_normalize_without_changing_classifier_rules() {
+        let mut config = DetectionConfig {
+            degrade_rule: DegradeRule::TargetMismatch,
+            degraded_models: vec!["claude-haiku-4.5".into()],
+            ..DetectionConfig::default()
+        };
+        config.normalize_fingerprint_rule();
+        assert_eq!(config.degrade_rule, DegradeRule::DegradedModel);
+        assert_eq!(config.degraded_models, vec!["gpt-5.6-luna".to_string()]);
+    }
+
+    #[test]
+    fn text_probes_cannot_enter_legacy_combined_or_confirmation_workflows() {
+        let models = vec!["gpt-5.6-luna".to_string()];
+        for method in [DetectionMethod::Candy, DetectionMethod::Pelican] {
+            let mut config = Config::default();
+            config.detection_methods = vec![DetectionMethod::Fingerprint, method];
+            assert!(
+                config
+                    .validate(&models)
+                    .unwrap_err()
+                    .contains("独立测试方法")
+            );
+            config.detection_methods.clear();
+            config.confirmation_method = Some(method);
+            assert!(config.validate(&models).is_err());
+            config.confirmation_method = None;
+            config.detection_method = method;
+            config.detection_methods = vec![DetectionMethod::Fingerprint];
+            assert!(config.validate(&models).is_err());
+            config.detection_methods.clear();
+            assert!(config.validate(&models).is_ok());
+        }
+    }
+
+    #[test]
+    fn repeat_aggregation_waits_for_all_children_and_ignores_errors() {
+        for (children, expected, status) in [
+            (vec!["degraded", "no_match"], "degraded", "completed"),
+            (vec!["no_match", "degraded"], "degraded", "completed"),
+            (vec!["failed", "degraded"], "degraded", "completed"),
+            (vec!["degraded", "failed"], "degraded", "completed"),
+            (vec!["no_match", "failed"], "no_match", "completed"),
+            (vec!["inconclusive", "no_match"], "no_match", "completed"),
+            (vec!["failed", "failed"], "inconclusive", "failed"),
+            (vec!["inconclusive", "failed"], "inconclusive", "completed"),
+        ] {
+            let mut j = job();
+            j.test_count = Some(2);
+            j.config.auto_move_group = true;
+            j.config.target_group_id = "degraded".into();
+            for (index, verdict) in children.iter().enumerate() {
+                if *verdict == "failed" {
+                    j.finish("failed", "inconclusive", "request failed", index as u64);
+                } else {
+                    j.finish_detection(verdict, "single result", index as u64);
+                }
+                assert_eq!(j.group_state, "none");
+                j.settle_test_batch();
+                if index == 0 {
+                    assert_eq!(j.status, "running");
+                    assert_eq!(j.group_state, "none");
+                    assert_eq!(j.test_index(), Some(2));
+                }
+            }
+            assert_eq!(j.verdict, expected);
+            assert_eq!(j.status, status);
+            assert_eq!(
+                j.group_state,
+                if expected == "degraded" {
+                    "pending"
+                } else {
+                    "none"
+                }
+            );
+            let results = j.test_results.len();
+            j.settle_test_batch();
+            assert_eq!(j.test_results.len(), results);
+        }
+    }
+
+    #[test]
+    fn cancellation_interruption_and_storage_limit_never_complete_a_batch() {
+        for status in ["cancelled", "interrupted"] {
+            let mut j = job();
+            j.test_count = Some(2);
+            j.config.auto_move_group = true;
+            j.finish_detection("degraded", "first test", 1);
+            j.settle_test_batch();
+            j.finish(status, "inconclusive", "stopped", 2);
+            j.settle_test_batch();
+            assert_eq!(j.status, status);
+            assert_eq!(j.verdict, "inconclusive");
+            assert_eq!(j.test_results.len(), 1);
+            assert_eq!(j.group_state, "none");
+        }
+        let mut j = job();
+        j.test_count = Some(2);
+        j.finish_detection("degraded", "first test", 1);
+        j.settle_test_batch();
+        j.attempts.push(Attempt {
+            request_id: None,
+            at: 2,
+            error: Some("limit".into()),
+            diagnostics: Some(ProbeDiagnostics {
+                kind: "persistence_limit".into(),
+                ..ProbeDiagnostics::default()
+            }),
+        });
+        j.finish("failed", "inconclusive", "limit", 2);
+        j.settle_test_batch();
+        assert_eq!(j.status, "failed");
+        assert_eq!(j.verdict, "inconclusive");
+        assert_eq!(j.test_results.len(), 1);
+        assert_eq!(j.group_state, "none");
     }
 }

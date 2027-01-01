@@ -10,6 +10,7 @@ import {
   Info, MousePointerClick, RefreshCw, RotateCcw, Save, ShieldAlert, SlidersHorizontal, TriangleAlert, Undo2, Upload, UserX,
 } from '@lucide/vue'
 import PassiveHelp from './PassiveHelp.vue'
+import DetectionCounts from './DetectionCounts.vue'
 import { createRequestId } from '../request-id'
 import { emptySchedule, matchesSchedule, normalizeSchedules, period, useNormalGroupList } from '../schedules'
 import { api, date, statusLabels } from '../api'
@@ -69,9 +70,14 @@ async function showFingerprintModel(field = 'model') {
 
 function normalizeFilters(config: Config) {
   config.cycle ??= {
-    enabled: false, initialDelayMinutes: 30, normalIntervalMinutes: 30, degradedIntervalMinutes: 2880,
+    enabled: false, detectionMethod: 'fingerprint', initialDelayMinutes: 30, normalIntervalMinutes: 30, degradedIntervalMinutes: 2880,
     scope: 'all', accountIds: [], fallbackGroupId: '', degradedGroupId: '', accountGroups: {},
   }
+  config.cycle.detectionMethod ??= 'fingerprint'
+  config.fingerprintNormalTests ??= 2
+  config.fingerprintRecoveryTests ??= 3
+  config.candyNormalTests ??= 2
+  config.candyRecoveryTests ??= 3
   config.passive ??= {enabled:false, plans:[], groups:[], rules:['gpt-6.3-astra','gpt-6.2-astra','gpt-6.2-sol','gpt-6.1-sol'].map(model => {
     const target = model.endsWith('-astra') ? 0.98 : null
     return {model,safety:'auto',httpTopP:target,wsTopP:target}
@@ -208,13 +214,16 @@ const passiveError = computed(() => {
 const confirmBeforeDetect = computed({ get: () => !cfg.value.skipDetectConfirm, set: on => { cfg.value.skipDetectConfirm = !on } })
 const editingId = ref<string|null>(null)
 const editing = computed(() => cfg.value.schedules?.find(p => p.id === editingId.value))
-const methodOptions = (Object.keys(detectionMethodLabels) as DetectionMethod[]).map(value => ({value, label: detectionMethodLabels[value]}))
+const autoMethodOptions = [{value:'fingerprint',label:'指纹检测'},{value:'candy',label:'糖果检测'}]
+const methodOptions = (['fingerprint','audio','top_p'] as const).map(value => ({value, label: detectionMethodLabels[value]}))
 const confirmationOptions = [{value: '', label: '不要求额外复检'}, ...methodOptions]
 const selectedMethods = computed(() => detectionMethodsOf(cfg.value))
 const methodHelp: Record<DetectionMethod, string> = {
   fingerprint: '发送数字挑战，按指纹库匹配结果判定。可在下方单独指定模型。',
   audio: '发送 10 ms 的 demo.wav。完整回复 NONE 或明确拒绝音频计为命中，AUDIO 或 audio_too_short 计为未命中。',
   top_p: '发送文本请求，不指定 top_p。上游返回 0.98 计为命中，1.0 计为未命中，其他值或缺失时证据不足。',
+  candy: '按糖果题的有效答案判定。手动仅诊断，自动循环和定时可用于账号处理。',
+  pelican: '只支持手动生成 HTML 预览，结果由人工查看，不参与自动判定。',
 }
 const confirmationMethod = computed({
   get: () => cfg.value.confirmationMethod ?? '',
@@ -339,7 +348,7 @@ const modelOptions = computed(() => models.value.map(m => ({ value: m, label: m 
 const effortOptions = ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'].map(s => ({ value: s, label: s || '不传递' }))
 const groupChoices = computed(() => props.groups.map(g => ({ value: g.id, label: g.name })))
 const pendingOptions = computed(() => [{ value: '', label: '未选择' }, ...groupChoices.value])
-const targetOptions = computed(() => [{ value: '', label: '不使用（隐藏移入降智按钮）' }, ...groupChoices.value])
+const targetOptions = computed(() => [{ value: '', label: '未设置（确认降智后不移组）' }, ...groupChoices.value])
 const normalSelection = computed({
   get: () => cfg.value.normalGroupIds ?? [],
   set: (ids: string[]) => { cfg.value.normalGroupIds = ids },
@@ -348,39 +357,12 @@ const normalSelection = computed({
 const normalOptions = computed(() => [...groupChoices.value, ...normalSelection.value
   .filter(id => !props.groups.some(g => g.id === id))
   .map(id => ({ value: id, label: `已删除的分组 ${id}` }))])
-const ruleOptions = [{ value: 'degraded_model', label: '出现降级模型' }, { value: 'target_mismatch', label: '与目标模型不匹配' }]
-const targetModel = computed(() => {
-  const model = cfg.value.requestModel.trim()
-  return parseAliases(aliases.value)?.[model] || model
-})
-const targetInBank = computed(() => props.banks.active.models.some(m => m.id === targetModel.value))
 const groupOptions = computed(() => [{ value: '__ungrouped__', label: '未分组' }, ...groupChoices.value])
 const planOptions = computed(() => Array.from(new Set(props.accounts.map(a => a.planType || 'unknown'))).sort().map(p => ({ value: p, label: p })))
 const statusOptions = [{ value: '', label: '全部已启用状态' }, ...Object.entries(statusLabels).map(([value, label]) => ({ value, label }))]
 const kindOptions = [{ value: 'interval', label: '固定间隔' }, { value: 'daily', label: '每日时刻' }]
 const scopeOptions = [{ value: 'filter', label: '动态匹配筛选条件' }, { value: 'ids', label: '固定账户列表' }]
 const rejectedOptions = [{ value: 'continue', label: '保留账户调度，下次继续自动检测' }, { value: 'disable', label: '停止该账户调度' }]
-
-// Degraded-model chips grouped by family; selections missing from the
-// active bank stay visible so they can be removed before saving.
-const familyNames: Record<string, string> = { gpt: 'GPT', claude: 'Claude', gemini: 'Gemini', grok: 'Grok', deepseek: 'DeepSeek', qwen: 'Qwen' }
-const modelFamilies = computed(() => {
-  const families = new Map<string, { value: string; label: string }[]>()
-  for (const m of props.banks.active.models) {
-    const family = m.family || 'other'
-    if (!families.has(family)) families.set(family, [])
-    families.get(family)!.push({ value: m.id, label: m.label })
-  }
-  const known = new Set(props.banks.active.models.map(m => m.id))
-  const missing = cfg.value.degradedModels.filter(m => !known.has(m))
-  return [
-    ...[...families].map(([family, list]) => ({ family, name: familyNames[family] || family, models: list, missing: false })),
-    ...(missing.length ? [{ family: '__missing__', name: '不在当前库', models: missing.map(m => ({ value: m, label: m })), missing: true }] : []),
-  ]
-})
-const toggleModel = (model: string, checked: boolean) => {
-  cfg.value.degradedModels = checked ? [...cfg.value.degradedModels, model] : cfg.value.degradedModels.filter(x => x !== model)
-}
 
 watch(() => cfg.value.moveBeforeDetection, enabled => {
   if (!enabled) cfg.value.autoRestore = false
@@ -481,6 +463,11 @@ async function fetchModels() {
   } finally { loadingModels.value = false }
 }
 function save() {
+  if ([cfg.value.fingerprintNormalTests, cfg.value.fingerprintRecoveryTests, cfg.value.candyNormalTests, cfg.value.candyRecoveryTests].some(value => typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 10)) {
+    showSection('rules')
+    emit('error', '指纹与糖果的四项检测次数都须为1–10的整数。')
+    return
+  }
   if (cycleError.value) { showSection('cycle'); emit('error', cycleError.value); return }
   if (!cycle.value.enabled && passiveError.value) {
     showSection('passive')
@@ -534,18 +521,18 @@ function save() {
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><CalendarClock :size="17" /></span><div>
           <h3 :id="id('cycle')">逐账号自动循环</h3>
-          <p>首次等待 → 指纹检测 → 正常按短周期巡检，降智隔离后按长周期复测。</p>
+          <p>首次等待 → 按所选方法检测 → 正常按短周期巡检，降智隔离后按长周期复测。</p>
         </div></div>
         <ZSwitch v-model="cycle.enabled" label="开启逐账号自动循环" />
       </div>
       <div class="notice tone-info block">
-        <Info :size="15" /><span>自动检测按每个账号独立计时，分组不会同步倒计时。手动单号、检测所选和一键检测可随时跳过倒计时；已有检测或归组操作时仍会跳过。检测期间不移组，结果明确后再归组。</span>
+        <Info :size="15" /><span>自动检测按每个账号独立计时，分组不会同步倒计时。手动指纹可跳过倒计时并按结果归组；手动糖果与鹈鹕仅诊断，不改变循环。已有检测或归组操作时仍会跳过。循环检测期间不移组，结果明确后再归组。</span>
       </div>
       <div v-if="cycleStatus?.error" class="notice tone-warning block" role="status"><CircleAlert :size="15" /><span>{{ cycleStatus.error }}</span></div>
 
       <div class="cycle-step">
         <h4><span class="cycle-step-number">1</span>检测准备</h4>
-        <p class="help">选择可访问普通账号和降智隔离组的计量 Key。循环固定使用指纹检测，账号保持启用才能继续复测。</p>
+        <p class="help">选择可访问普通账号和降智隔离组的计量 Key。循环可选择指纹或糖果，账号保持启用才能继续复测。</p>
         <div class="grid">
           <div class="field">
             <span :id="id('cycle-key-label')" class="field-label">检测使用的计量 Key</span>
@@ -553,9 +540,14 @@ function save() {
             <span :id="id('cycle-key-help')" class="help">检测请求消耗此 Key 的额度，Key 需允许访问所选模型和目标账号。</span>
           </div>
           <div class="field">
-            <span class="field-label">指纹检测模型</span>
+            <span class="field-label">自动循环检测方法</span>
+            <ZSelect v-model="cycle.detectionMethod" :options="autoMethodOptions" aria-label="自动循环检测方法" />
+            <span class="help">默认指纹。自动糖果同样按结果归组和重新计时；鹈鹕仅支持手动。</span>
+          </div>
+          <div class="field">
+            <span class="field-label">检测请求模型</span>
             <ZInput v-model="cfg.requestModel" placeholder="填写 Key 可访问的模型名" aria-label="循环指纹检测模型" :aria-describedby="id('cycle-model-help')" />
-            <span :id="id('cycle-model-help')" class="help">默认沿用现有指纹模型；可输入模型名或读取目录后选择。</span>
+            <span :id="id('cycle-model-help')" class="help">三种手动检测及自动检测共用此模型；可输入模型名或读取目录后选择。</span>
           </div>
           <div class="field">
             <span class="field-label">从 Key 的模型目录选择</span>
@@ -566,6 +558,7 @@ function save() {
             </div>
           </div>
         </div>
+        <DetectionCounts v-model="cfg" />
       </div>
 
       <div class="cycle-step">
@@ -600,7 +593,7 @@ function save() {
           </div>
         </div>
         <p class="help cycle-timing">首次启用时间：{{ date(cycleStatus?.firstEnabledAt) }}。首次启用前已有账号从此时等待；之后新增账号按 CPR 添加时间等待。发现时已经到期则排队一轮。</p>
-        <p class="help">修改周期不会重置已经排好的时间：首次等待用于新纳入的账号，新间隔从后续轮次开始使用。重启、关闭再开启和删除历史都保留倒计时。手动检测会跳过等待，本轮检测及必要归组完成后重新计算自动周期。</p>
+        <p class="help">修改周期或检测方法不会重置已经排好的时间：首次等待用于新纳入的账号，新参数从后续轮次开始使用。重启、关闭再开启和删除历史都保留倒计时。手动指纹跳过等待，本轮检测及必要归组完成后重新计时；手动糖果和鹈鹕不改变计时。</p>
       </div>
 
       <div class="cycle-step">
@@ -653,7 +646,7 @@ function save() {
 
       <div class="cycle-step">
         <h4><span class="cycle-step-number">4</span>高级参数（可保持默认）</h4>
-        <p class="help">需要调整指纹判定阈值、挑战数、失败重试、超时或并发时再进入。循环始终使用指纹检测，且不自动停用 CPR 账号。</p>
+        <p class="help">需要调整指纹判定阈值、挑战数、失败重试、超时或并发时再进入。循环使用第1步选定的方法，且不自动停用 CPR 账号。</p>
         <div class="field">
           <ZSwitch v-model="confirmBeforeDetect" label="手动点击检测时显示确认窗口" />
           <span class="help">只影响单号、所选和一键检测的确认提示。手动检测可跳过倒计时，但不会重复提交已有检测或归组操作的账号，并消耗所选 Key 的额度。</span>
@@ -680,7 +673,7 @@ function save() {
     </div>
     <div v-if="!cycle.enabled && currentSection!=='cycle' && cfg.reviewScheduleActions" class="notice review-actions tone-warning block" role="status">
       <TriangleAlert :size="15" />
-      <span>旧计划已改用全局检测参数。确认降智后自动移组当前{{ cfg.autoMoveGroup ? '开启' : '关闭' }}。请核对降智目标和正常分组。</span>
+      <span>旧计划已改用全局检测参数。新指纹与自动糖果任务在配置降智目标后自动移组，请核对降智目标和正常分组。</span>
       <ZButton v-if="currentSection !== 'actions'" size="small" @click="showSection('actions')">核对降智处理</ZButton>
       <ZButton v-else size="small" @click="cfg.reviewScheduleActions=false">已核对，保存后不再提示</ZButton>
     </div>
@@ -708,7 +701,7 @@ function save() {
         </div>
         <div class="plan-line">
           <span>{{ scopeLabel(p) }}</span><span>{{ period(p) }}</span>
-          <span class="pill tone-primary">{{ selectedMethods.map(m => detectionMethodLabels[m]).join(' → ') }}</span>
+          <span class="pill tone-primary">{{ detectionMethodLabels[p.schedule.detectionMethod ?? 'fingerprint'] }}</span>
         </div>
         <div class="plan-line help">
           <span v-if="accountsReady">当前匹配 {{ accounts.filter(a=>matchesSchedule(a,p.schedule)).length }} 个账户</span>
@@ -749,6 +742,7 @@ function save() {
       <div class="grid">
         <div class="field"><span class="field-label">计划名称</span><ZInput v-model="editing.name" aria-label="计划名称" /></div>
         <div class="field"><label class="field-label" :for="id('priority')">优先级</label><input :id="id('priority')" v-model.number="editing.priority" type="number" min="0" max="4294967295" class="control" /></div>
+        <div class="field"><span class="field-label">定时计划检测方法</span><ZSelect v-model="editing.schedule.detectionMethod" :options="autoMethodOptions" aria-label="定时计划检测方法" /><span class="help">每个计划独立选择。指纹与自动糖果使用已保存的账号处理规则，鹈鹕只支持手动。</span></div>
       </div>
       <div class="subhead">执行周期</div>
       <div class="grid">
@@ -785,11 +779,11 @@ function save() {
 
     <section v-if="currentSection === 'manual'" ref="panel" class="panel manual" tabindex="-1" :aria-labelledby="id('manual')">
       <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><MousePointerClick :size="17" /></span><div><h3 :id="id('manual')">手动触发</h3><p>在账户页点击「检测」「检测所选」或「一键检测」时生效。</p></div></div>
+        <div class="panel-title"><span class="panel-icon"><MousePointerClick :size="17" /></span><div><h3 :id="id('manual')">手动触发</h3><p>在账户页点击「指纹」「糖果」「鹈鹕」「检测所选」或「一键检测」时生效。</p></div></div>
       </div>
       <div class="field">
         <ZSwitch v-model="confirmBeforeDetect" label="手动检测前弹出确认窗口" />
-        <span class="help">关闭后直接加入检测队列。计量 Key 和检测方法在「高级检测参数」设置，移组规则在「传统检测方式 → 降智处理」设置。</span>
+        <span class="help">关闭后直接加入检测队列。账户行可分别检测，批量操作先选择方法。手动糖果和鹈鹕只作诊断；指纹沿用归组及启停规则。</span>
       </div>
     </section>
 
@@ -816,14 +810,16 @@ function save() {
     <!-- 2. Verdict rules -->
     <section v-if="currentSection === 'rules'" ref="panel" class="panel rules" tabindex="-1" :aria-labelledby="id('rules')">
       <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><ShieldAlert :size="17" /></span><div><h3 :id="id('rules')">降智检测</h3><p>{{ cycle.enabled ? '自动循环固定使用指纹检测，可调整下方的判定规则、挑战数和重试预算。' : '勾选至少一种初检方法。修改参数不会改变勾选状态。' }}</p></div></div>
+        <div class="panel-title"><span class="panel-icon"><ShieldAlert :size="17" /></span><div><h3 :id="id('rules')">检测方法与次数</h3><p>指纹和糖果分别设置次数；指纹保留原有置信度、排名与内部确认规则。</p></div></div>
         <div class="panel-actions"><ZButton :disabled="busy" title="阈值 20% / 90%，确认 1 轮，复测 1 次，失败重试 4 次，保留账户调度，间隔 10 秒，监听过载错误码" @click="useDefaults"><template #icon><RotateCcw :size="14" /></template>使用默认规则</ZButton></div>
       </div>
       <div v-if="rulesNotice" class="notice tone-info block" role="status"><Info :size="15" /><span>{{ rulesNotice }}</span></div>
+      <DetectionCounts v-model="cfg" />
 
-      <div v-if="cycle.enabled" class="notice tone-info block"><Fingerprint :size="15" /><span>自动循环固定使用指纹检测，不使用音频、top_p 或其他确认方法。下面的指纹判定和重试参数对循环生效。</span></div>
+      <div v-if="cycle.enabled" class="notice tone-info block"><Fingerprint :size="15" /><span>自动循环当前使用{{ detectionMethodLabels[cycle.detectionMethod ?? 'fingerprint'] }}，可在「自动循环 → 检测准备」更换。下面的指纹参数仅在指纹检测时使用。</span></div>
       <div v-else class="field rule-field detection-method-field">
-        <span :id="id('method')" class="field-label">检测方法</span>
+        <span :id="id('method')" class="field-label">旧版组合检测方法（兼容已有设置）</span>
+        <span class="help">账户行和批量操作使用显式选择的方法；自动循环与定时计划分别选择指纹或糖果。以下保留旧版组合配置与历史兼容。</span>
         <div class="method-options" role="group" :aria-labelledby="id('method')">
           <label v-for="option in methodOptions" :key="option.value" class="method-option" :class="{ selected: selectedMethods.includes(option.value) }">
             <span class="field-row">
@@ -896,27 +892,8 @@ function save() {
         </div>
         <div class="field rule-field">
           <span :id="id('rule')" class="field-label">降智判定规则</span>
-          <ZSegmented v-model="cfg.degradeRule" :options="ruleOptions" :aria-labelledby="id('rule')" aria-label="降智判定规则" />
-          <span v-if="cfg.degradeRule === 'degraded_model'" class="help">最高候选在下方名单内时计为命中。指纹检测模型本身在名单内时不判定。</span>
-          <span v-else class="help">最高候选与目标模型 <b class="mono">{{ targetModel }}</b> 不一致即视为降智（目标模型为请求模型经别名映射后的结果，需在当前指纹库内）。
-            <b v-if="!targetInBank" class="text-danger">当前目标模型不在指纹库中，请在别名中映射到库内模型。</b></span>
-        </div>
-
-        <div v-if="cfg.degradeRule === 'degraded_model'" class="models" role="group" :aria-labelledby="id('models')">
-          <div class="models-head">
-            <span :id="id('models')" class="field-label">降级模型名单</span>
-            <span class="pill" :class="cfg.degradedModels.length ? 'tone-primary' : 'tone-danger'">已选 {{ cfg.degradedModels.length }} / {{ banks.active.models.length }}</span>
-            <span class="help">点选即可加入或移出名单，至少选择 1 个。</span>
-          </div>
-          <div v-for="fam in modelFamilies" :key="fam.family" class="family">
-            <span class="family-name" :class="{ 'text-warning': fam.missing }">{{ fam.name }}</span>
-            <div class="chips">
-              <label v-for="m in fam.models" :key="m.value" class="chip" :class="{ on: cfg.degradedModels.includes(m.value), missing: fam.missing }" :title="fam.missing ? '当前指纹库不存在此模型，保存前请移出' : m.value">
-                <input type="checkbox" class="visually-hidden" :checked="cfg.degradedModels.includes(m.value)" @change="toggleModel(m.value, ($event.target as HTMLInputElement).checked)">
-                <span class="tick"><Check v-if="cfg.degradedModels.includes(m.value)" :size="10" :stroke-width="3.5" /></span>{{ m.label }}
-              </label>
-            </div>
-          </div>
+          <strong class="mono">gpt-5.6-luna</strong>
+          <span class="help">新的指纹检测仅将此模型计为降智候选，保留原有置信度、排名及连续确认规则。请求模型本身为 Luna（包括别名映射）时仍按原规则豁免。旧配置与历史保留用于兼容。</span>
         </div>
       </details>
       <details class="disclosure rule-fold" :open="generalOpen" @toggle="generalOpen = ($event.target as HTMLDetailsElement).open">
@@ -939,7 +916,7 @@ function save() {
     <!-- Shared account actions -->
     <section v-if="currentSection === 'actions'" ref="panel" class="panel actions" tabindex="-1" :aria-labelledby="id('actions')">
       <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><UserX :size="17" /></span><div><h3 :id="id('actions')">降智处理</h3><p>手动、被动、日志和定时检测共用以下设置。</p></div></div>
+        <div class="panel-title"><span class="panel-icon"><UserX :size="17" /></span><div><h3 :id="id('actions')">降智处理</h3><p>指纹与自动糖果检测使用以下处理规则；手动糖果和鹈鹕仅诊断，不执行账号操作。</p></div></div>
       </div>
       <div class="action-section span-all" role="group" :aria-labelledby="id('destinations')">
         <h4 :id="id('destinations')"><FolderOpen :size="16" />分组设置</h4>
@@ -982,8 +959,8 @@ function save() {
         <h4 :id="id('degraded')"><ShieldAlert :size="16" class="text-danger" />确认降智后</h4>
         <div class="action-box">
           <div class="action-row">
-            <ZSwitch v-model="cfg.autoMoveGroup" label="确认降智后移入指定分组" />
-            <span class="help">关闭后仍可手动移入降智目标分组。</span>
+            <span class="field-label">确认降智后移入指定分组</span>
+            <span class="help">配置上方「降智目标分组」后自动执行；未配置时允许检测，但会明确显示未移组。旧版开关不影响新指纹或自动糖果任务。</span>
           </div>
           <div class="action-row">
             <ZSwitch v-model="cfg.autoDisable" label="确认降智后自动关闭该账户调度" />
@@ -1305,27 +1282,6 @@ function save() {
 .notice.block { margin-top: 16px; }
 .notice.block:first-child, .panel-head + .notice.block { margin-top: 0; margin-bottom: 16px; }
 .button-row { display: flex; flex-wrap: wrap; gap: 8px; }
-
-/* Native inputs share the library text-field look: hairline, accent focus ring. */
-.control {
-  width: 100%; min-width: 0; height: var(--z-control-height); padding: 0 12px;
-  border: 0; border-radius: var(--radius-control); outline: 0;
-  background: var(--z-input-bg); color: var(--label);
-  box-shadow: var(--z-input-shadow);
-  font-size: var(--z-font-size); font-weight: 500;
-  transition: box-shadow var(--dur-hover) var(--ease-out), background-color var(--dur-hover) var(--ease-out);
-}
-.control:hover:not(:focus) { box-shadow: var(--z-input-hover-shadow); }
-.control:focus { box-shadow: var(--z-input-active-shadow); }
-.control[aria-invalid=true] { box-shadow: inset 0 0 0 1px var(--red); }
-.control[aria-invalid=true]:focus { box-shadow: var(--z-input-error-active-shadow); }
-.control:disabled, .control[readonly] { background: var(--surface-fill); }
-.control::placeholder { font-weight: 400; color: var(--label-3); opacity: .85; }
-.control[type=number] { appearance: textfield; -moz-appearance: textfield; font-variant-numeric: tabular-nums; }
-.control[type=number]::-webkit-inner-spin-button, .control[type=number]::-webkit-outer-spin-button { margin: 0; appearance: none; -webkit-appearance: none; }
-textarea.control { height: auto; padding: 9px 12px; line-height: 1.6; resize: vertical; font-weight: 400; }
-textarea.control.mono { font-size: 12px; }
-html[data-theme='dark'] .control { color-scheme: dark; }
 .switch-cell { display: flex; align-items: center; min-height: var(--z-control-height); }
 
 /* ---------- Degraded-model chips (toggle buttons) ---------- */

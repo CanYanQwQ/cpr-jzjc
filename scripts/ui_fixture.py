@@ -5,7 +5,7 @@ import json
 import time
 from pathlib import Path
 
-from protocol_smoke import BINARY, ROOT, Host
+from protocol_smoke import BINARY, ROOT, Host, model_events
 
 
 def main():
@@ -26,7 +26,8 @@ def main():
             "fallbackGroupId": "", "degradedGroupId": "", "accountGroups": {},
         }
         sample_config = copy.deepcopy(display_config)
-        sample_config.update(lowConfidencePercent=0, degradedPercent=0, retryDelaySeconds=0, challengesPerRound=3,
+        sample_config.update(detectionMethod="fingerprint",fingerprintNormalTests=1,fingerprintRecoveryTests=1,
+                             lowConfidencePercent=0, degradedPercent=0, retryDelaySeconds=0, challengesPerRound=3,
                              aliases={sample_config['requestModel']: 'gpt-5.6-luna'})
         sample_config["schedule"]["enabled"] = False
         host.request("api/config", {"config": sample_config, "revision": initial["configRevision"]})
@@ -53,7 +54,24 @@ def main():
                 "planType": ["free", "plus", "pro", "team"][i % 4],
                 "groups": [{"id": f"group-{i % 3}", "name": ["默认组", "业务组", "备用组"][i % 3]}],
             })
-        fixture = {"bootstrap": bootstrap, "accounts": accounts, "report": host.request("api/report?id=" + job),
+        fingerprint_report=host.request("api/report?id=" + job)
+        diagnostic_reports={}
+        original=host.callback
+        for method,output in [
+            ("candy",'{"answer":21,"reason":"按形状和口味的最坏情况保证互补配对。"}'),
+            ("pelican",'<html><style>@keyframes walk{to{transform:translateX(32px)}}svg{animation:walk 2s infinite alternate}</style><svg viewBox="0 0 160 90"><text x="20" y="50">鹈鹕骑自行车</text></svg></html>'),
+        ]:
+            def callback(name,params,body,text=output):
+                if name=="host.model.stream_read":
+                    return model_events({"type":"response.completed","response":{"status":"completed","output":[
+                        {"type":"message","content":[{"type":"output_text","text":text}]}]}},end=True)
+                return original(name,params,body)
+            host.callback=callback
+            diagnostic=host.request("api/submit",{"accountIds":["acct-test"],"requestId":"ui-"+method,"method":method})["submitted"][0]
+            host.tick(4)
+            diagnostic_reports[method]=host.request("api/report?id="+diagnostic)
+        fixture = {"bootstrap": bootstrap, "accounts": accounts, "report": fingerprint_report,
+                   "diagnosticReports":diagnostic_reports,
                    "cycle": {"enabled": False, "firstEnabledAt": None, "error": None, "accounts": []}}
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(fixture, ensure_ascii=False, indent=2), encoding="utf-8")

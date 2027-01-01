@@ -92,3 +92,15 @@ install(input=>{
 })
 assert.deepEqual(await api.save(cycleConfig,3),{config:cycleConfig,revision:4})
 console.log('Account cycle: read-only status and custom intervals with multi-group configuration passed.')
+
+for(const method of ['fingerprint','candy','pelican']){
+  install(input=>{
+    assert.equal(input.method,'POST')
+    assert.equal(input.path,'api/submit')
+    assert.deepEqual(JSON.parse(input.body),{accountIds:['a','b'],requestId:'stable-'+method,method})
+    return response({submitted:['job-a','job-b']})
+  })
+  assert.deepEqual(await api.submit(['a','b'],'stable-'+method,method),{submitted:['job-a','job-b']})
+  assert.equal(calls.length,1)
+}
+console.log('Manual methods: explicit method and stable request IDs are preserved.')

@@ -118,6 +118,29 @@ jobs:
               subprocess.run([sys.executable, 'scripts/protocol_smoke.py', '--binary',
                               str(Path(directory) / 'bin/modeltrace-health'), '-v'], check=True)
           PY
+      - name: Verify upgrade from v1.0.3
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, subprocess, sys, urllib.request
+          from pathlib import Path
+          target = os.environ['CPR_TARGET']
+          expected = {
+              'x86_64-unknown-linux-gnu': '751e3cae721dd9c709344ba0afb6510971bf20e4a58ef0b84650e10c3242be94',
+              'aarch64-unknown-linux-gnu': 'd764a3647f155d65a717e9035f86ebf84395bee062b8ce0ff3d993500d43aae3',
+          }[target]
+          baseline = Path('.cache/baseline')
+          baseline.mkdir(parents=True, exist_ok=True)
+          name = f'personal.modeltrace-health-1.0.3-{target}.tar.gz'
+          previous = baseline / name
+          url = 'https://github.com/CanYanQwQ/cpr-jzjc/releases/download/v1.0.3/' + name
+          with urllib.request.urlopen(url, timeout=60) as response:
+              previous.write_bytes(response.read())
+          assert hashlib.sha256(previous.read_bytes()).hexdigest() == expected, 'Baseline digest mismatch'
+          current = list(Path('dist').glob('*.tar.gz'))
+          assert len(current) == 1
+          subprocess.run([sys.executable, 'scripts/upgrade_smoke.py',
+                          str(previous), str(current[0])], check=True)
+          PY
       - name: Run browser regressions
         if: always() && !cancelled() && matrix.target == 'x86_64-unknown-linux-gnu' && steps.package.outcome == 'success'
         env:

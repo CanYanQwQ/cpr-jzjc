@@ -1,6 +1,6 @@
 # 更新日志
 
-本分支基于上游 v3.8.0，适配 CPR 3.71.0；v1.0.3 支持随时手动和一键检测，完成后重算逐账号自动周期。当前安装包见[本仓库 Releases](https://github.com/CanYanQwQ/cpr-jzjc/releases)，下方保留[上游版本记录](https://github.com/Victor-Tau/cpr-jzjc/releases)。当前用法见[使用指南](docs/usage.md)。
+本分支基于上游 v3.8.0，适配 CPR 3.71.0；v1.0.4 新增糖果、鹈鹕、多次验证及账号内结果预览，自动检测可选指纹或糖果。当前安装包见[本仓库 Releases](https://github.com/CanYanQwQ/cpr-jzjc/releases)，下方保留[上游版本记录](https://github.com/Victor-Tau/cpr-jzjc/releases)。当前用法见[使用指南](docs/usage.md)。
 
 ## 宿主兼容性
 
@@ -8,6 +8,7 @@
 
 | 插件版本 | CPR 宿主范围 |
 | --- | --- |
+| 1.0.4（本分支） | 仅 3.71.0 正式版（RPC v9，middleware v7） |
 | 1.0.3（本分支） | 仅 3.71.0 正式版（RPC v9，middleware v7） |
 | 1.0.2（本分支） | 仅 3.71.0 正式版（RPC v9，middleware v7） |
 | 3.8.0 | 3.70.0-rc.4、3.70.0、3.70.1-rc.N（RPC v9，middleware v7） |
@@ -74,6 +75,16 @@
 | 1.3.0–1.5.0 | >=3.29.1、<3.30.0 |
 
 升级时通过宿主更新现有插件实例，可保留兼容 schema 下的配置、计划、历史与指纹库。版本中特有的数据保留变化在对应条目注明。
+
+## [1.0.4](https://github.com/CanYanQwQ/cpr-jzjc/releases/tag/v1.0.4)
+
+- 指纹继续按原作者 Luna 方式判定，手动、定时和循环均保留对应归组动作；其他候选不同于请求模型时不会因此判降智。
+- 自动循环和每个定时计划可选指纹或糖果；手动糖果与鹈鹕只供查看，不移组、停用或修改自动时钟。
+- 指纹与糖果分别设置正常／恢复检测次数，默认 2／3；忽略报错和不确定结果，有效结果中任一次降智则整轮降智，全部失败保留旧结论。
+- 账号行三类检测按钮和紧凑结果展开区替换报告入口，保留历史及每次回答；鹈鹕使用隔离的 HTML／SVG 预览。
+- 最近记录色块移到账号状态和检测结果之间，居中放大并适配手机。
+
+[详细说明](docs/releases/v1.0.4.md)
 
 ## [1.0.3](https://github.com/CanYanQwQ/cpr-jzjc/releases/tag/v1.0.3)
 

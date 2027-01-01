@@ -147,12 +147,16 @@
 /* Unavailable row actions keep their place but drop the button shape. */
 .account-table .row-actions button:disabled:not([aria-busy=true]) { background: transparent; box-shadow: none; }
 .row-actions .row-delete:not(:disabled):hover { color: var(--red-text); background: var(--red-tint); }
+.account-row-actions { align-items:stretch; }
+.diagnostic-actions { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:4px; width:100%; }
+.diagnostic-actions>button { padding-inline:6px; min-width:0; }
 
 .list-toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 12px}
 .list-filters{display:flex;align-items:center;flex-wrap:wrap;gap:8px;flex:1 1 640px;min-width:0}
 .list-search{flex:1 1 220px;min-width:180px;max-width:300px}
 .list-filter{flex:0 1 140px;width:140px;min-width:112px}
 .list-actions{display:flex;align-items:center;gap:8px;margin-left:auto}
+.manual-method-select{width:158px;min-width:130px;flex:none}
 .move-actions{display:flex;align-items:center;gap:6px;padding-right:8px;margin-right:2px;border-right:1px solid var(--separator)}
 .move-actions :is(.normal,.original):not(:disabled){color:var(--green-text)}
 .move-actions .degraded:not(:disabled){color:var(--red-text)}
@@ -226,6 +230,22 @@
 .row-actions{display:flex;align-items:center;gap:4px}
 .pill.sm{height:18px;padding:0 6px;font-size:11px}
 .pill.lg{height:28px;padding:0 12px;font-size:14px}
+.method-results{gap:2px;width:100%}
+.method-result-line{display:flex;align-items:center;gap:7px;width:100%;min-width:0;max-width:100%;padding:2px 0;border:0;background:none;color:var(--label);font:inherit;font-size:12px;text-align:left;border-radius:4px;cursor:pointer}
+.method-result-line:hover{background:var(--fill-1)}
+.method-result-line .cell-method{flex:0 0 28px}
+.method-result-verdict{flex:none}
+.method-result-line .cand-inline{margin-left:auto;max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}
+.method-result-line .cand-inline b{flex:none}
+.results-toggle{display:inline-flex;align-items:center;gap:3px;margin-top:2px}
+.results-toggle[aria-expanded=true]>svg{transform:rotate(90deg)}
+.trend-empty{display:block;text-align:center}
+.account-trend{display:grid;grid-template-columns:repeat(5,12px);justify-content:center;align-content:center;max-width:100%;gap:1px 4px;margin:auto}
+.account-trend button{display:grid;place-items:center;width:12px;height:23px;padding:6px 0;border:0;background:none;cursor:pointer;border-radius:3px}
+.account-trend button::before{content:"";display:block;width:11px;height:11px;background:var(--label-3);border-radius:2px}
+.account-trend button.degraded::before{background:var(--red)}
+.account-trend button.no_match::before{background:var(--green)}
+.account-trend button:hover::before{transform:scale(1.15)}
 
 /* ---------- Dialog placement ---------- */
 /* Centre in the on-screen part of the iframe; see visible-area.ts. */
@@ -344,6 +364,35 @@
 .attempt-meta{display:flex;flex-wrap:wrap;gap:2px 12px;margin-top:3px;font-size:var(--text-footnote);color:var(--label-3)}
 .attempt-meta code{font-size:11.5px;color:var(--label-2);overflow-wrap:anywhere}
 
+/* Inline results stay within their row; generated markup has its own sandbox. */
+.list-panel td[colspan]{white-space:normal;min-width:0}
+.list-panel [data-expanded-content]{min-width:0;max-width:100%}
+.account-result-detail{min-width:0}
+.detection-results{max-height:min(72dvh,720px);overflow:auto;overscroll-behavior:contain;min-width:0;max-width:100%;padding:0 2px 4px;font-size:13px;scrollbar-gutter:stable}
+.detection-results:focus{outline:none}
+.detection-results:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px}
+.result-navigation{position:sticky;top:0;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 0 10px;background:var(--surface)}
+.result-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:2px;border-radius:9px;background:var(--fill-2)}
+.result-tabs>button{padding:6px 18px;border:0;border-radius:7px;background:none;font:inherit;color:var(--label-2);cursor:pointer}
+.result-tabs>button[aria-selected=true]{background:var(--surface);color:var(--accent-text);font-weight:600;box-shadow:var(--shadow-control)}
+.result-content{min-width:0}
+.result-record-control{display:flex;align-items:center;gap:8px;min-width:0;margin-bottom:10px}
+.result-record-control>:first-child{flex:1;min-width:0;max-width:100%}
+.result-record-control>button{flex:none}
+.detection-results .rpt{gap:10px}
+.detection-results .rpt-who{padding:8px 12px}
+.detection-results .rpt-verdict{padding:10px 12px;gap:8px 24px}
+.detection-results .rpt-metric strong{font-size:16px;line-height:22px}
+.detection-results .rpt-facts>div{padding:8px 12px}
+.detection-results .rpt-facts dd{white-space:normal;overflow-wrap:anywhere}
+.detection-results .rpt-section{padding:12px}
+.detection-results .rpt-status{line-height:1.5}
+.detection-results .rpt-round{width:340px}
+.test-results{display:flex;flex-wrap:wrap;gap:5px}
+.static-preview{display:block;width:100%;height:360px;min-height:180px;max-height:50dvh;margin:12px 0 8px;border:1px solid var(--separator-strong);border-radius:var(--radius-control);background:#fff;color-scheme:light}
+.result-output{max-height:240px;margin-top:10px;padding:12px;overflow:auto;border-radius:var(--radius-control);background:var(--surface-fill);font:12px/1.6 var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.candy-answer{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px 12px;margin-top:12px;color:var(--label)}
+
 /* ---------- Responsive ---------- */
 @media(max-width:1180px){
   .overview{grid-template-columns:repeat(6,minmax(0,1fr))}
@@ -359,6 +408,7 @@
   .list-actions>.z-button,.list-actions>button{flex:1}
   .account-toolbar .list-actions{min-width:0;max-width:100%;flex-wrap:wrap}
   .account-toolbar .list-actions>button{flex:1 1 140px;min-width:0;max-width:100%}
+  .account-toolbar .manual-method-select{flex:1 1 100%;width:100%;min-width:0}
   .list-hint{display:none}
   .rpt-kv.grid{grid-template-columns:minmax(0,1fr)}
 }
@@ -410,12 +460,26 @@
   .list-panel td:first-child label { min-height: 40px; justify-content: center; width: 32px; }
   .list-panel td:nth-child(2) { flex: 1 0 calc(100% - 40px); }
   .list-panel td:last-child, .history-table td:nth-child(n+3),
-  .account-table td:nth-child(6), .account-table td:nth-child(7) { flex-basis: 100%; }
+  .account-table td:nth-child(n+6) { flex-basis: 100%; }
   .account-table td:nth-child(4) { max-width: 100%; }
-  .account-table td:nth-child(7):has(.cell-empty),
   .history-table td:nth-child(4):has(.cell-empty) { display: none; }
   .list-panel .row-actions { width: 100%; justify-content: flex-start; flex-wrap: wrap; gap: 6px; }
   .list-panel .row-actions button { min-height: 44px; flex: 1 0 auto; }
+  .list-panel .diagnostic-actions{width:100%;gap:6px}
+  .list-panel .diagnostic-actions>button{width:100%;min-width:0}
+  .account-table td:has(>.account-trend){display:flex;justify-content:center}
+  .account-table .account-trend{grid-template-columns:repeat(10,12px);width:max-content;margin:0}
+  .list-panel tbody tr:has(>td[colspan]){display:block;padding:6px 0 12px}
+  .list-panel tbody tr>td[colspan]{display:block;flex:1 1 100%;width:100%;max-width:100%;min-width:0;padding:0}
+  .list-panel td[colspan]>[data-expanded-content]{width:100%;min-width:0;max-width:100%;padding:0}
+  .list-panel td[colspan] .detection-results{padding:0 1px 4px}
+  .result-tabs{flex:1;min-width:0}
+  .result-tabs>button{padding:8px 4px;min-height:36px}
+  .result-navigation>button{flex:none;padding-inline:7px}
+  .detection-results .rpt-round{width:100%;margin-left:0}
+  .detection-results .rpt-kv.grid{grid-template-columns:minmax(0,1fr)}
+  .detection-results .rpt-section{padding:10px}
+  .static-preview{height:300px}
   .list-panel .cell-stack { padding-block: 0; }
   .list-panel .cell-stack:has(time) { flex-direction: row; align-items: center; flex-wrap: wrap; gap: 8px; }
   .list-panel .cand { max-width: 100%; }
@@ -448,9 +512,3 @@
 @media (pointer: coarse) {
   input:not([type=checkbox], [type=radio], [type=range]), textarea, .settings .control { font-size: 16px; }
 }
-.account-trend{display:flex;align-items:center;max-width:100%;gap:2px}
-.account-trend button{border:0;background:transparent;cursor:pointer;flex:0 1 13px;min-width:7px;padding:5px 0}
-.account-trend button::before{content:"";display:block;height:7px;background:var(--label-3);border-radius:2px}
-.account-trend button.degraded::before{background:var(--red)}
-.account-trend button.no_match::before{background:var(--green)}
-.account-trend button:hover::before{transform:scaleY(1.5)}

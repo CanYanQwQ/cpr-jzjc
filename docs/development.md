@@ -41,7 +41,7 @@ Rust 与前端依赖分别由 `backend/Cargo.lock` 和 `frontend/pnpm-lock.yaml`
 
 ## 自动构建与发布
 
-本分支 v1.0.3 支持随时手动和一键检测，完成后重算逐账号周期。v1.0.2 引入的循环继续使用已有指纹引擎和任务队列，独立持久保存账号时钟和待处理动作，旧计划在循环开启时停止自动调度。
+本分支 v1.0.4 提供三类手动检测，循环和每个计划可选指纹或糖果，账号内展开三类结果。指纹与糖果分别在单次判定外进行正常／恢复次数聚合，只有最终结论执行一次归组。显式手动糖果和鹈鹕不更新循环状态或动作。v1.0.2 引入的循环继续使用已有任务队列，独立持久保存账号时钟和待处理动作，旧计划在循环开启时停止自动调度。
 
 本分支适配 CPR 3.71.0。SDK 与官方打包器固定到该版本的提交 `8f13e01dc723aa819475e921c8bc2655e00089af`，清单范围为 `=3.71.0`。依据为官方[清单文档](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/crates/gateway-plugin/sdk/docs/manifest.md)、[宿主合同](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/crates/gateway-plugin/runtime/plugin-host-compatibility.json)及[打包文档](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/apps/plugin-cli/README.md)。
 
@@ -168,6 +168,7 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 ```json
 {
   "enabled": false,
+  "detectionMethod": "fingerprint",
   "initialDelayMinutes": 30,
   "normalIntervalMinutes": 30,
   "degradedIntervalMinutes": 2880,
@@ -179,7 +180,9 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 }
 ```
 
-三个间隔均为 1–43200 的整分钟数。`scope` 为 `all` 或 `ids`，`accountIds` 仅在 `ids` 时限定检测范围。`accountGroups` 按账号 ID 保存手动多选的正常目标组；空列表和缺少该账号的条目都使用兜底组。循环不使用 `Origins` 自动捕获的原组信息。
+三个间隔均为 1–43200 的整分钟数。`detectionMethod` 只允许 `fingerprint` 或 `candy`，缺省为前者；`Schedule` 中同名字段可为各计划选择方法。`scope` 为 `all` 或 `ids`，`accountIds` 仅在 `ids` 时限定检测范围。`accountGroups` 按账号 ID 保存手动多选的正常目标组；空列表和缺少该账号的条目都使用兜底组。循环不使用 `Origins` 自动捕获的原组信息。
+
+1.0.4 在配置中增加 `fingerprintNormalTests`、`fingerprintRecoveryTests`、`candyNormalTests`、`candyRecoveryTests`，默认 2／3、2／3，取值 1–10。新任务保存 `testCount` 和 `testResults`，轮次以 `testIndex` 标记外层测试归属，缺失这些字段的旧任务继续原语义。原单次指纹评分、挑战数和连续确认保持原有含义，聚合结束前不执行账户动作。糖果每次独立请求并保存结构化答案与有界原文；鹈鹕单次生成有界纯 HTML。列表摘要不附带大段模型正文。
 
 首次成功启用的时间保存在 `control/main.cycleStartedAt`，与开启配置同一次 CAS 写入。账号记录按稳定散列写入独立 `cycle` 命名空间的 64 个 `accounts-*` 分片，每片使用宿主返回的精确版本更新。历史回收不得移除仍未完成循环状态结算的任务。运行状态不包含账号凭据，配置导出不导出循环时钟。
 
@@ -201,7 +204,7 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 
 同一时刻只有一个调度请求可以推进队列。等待模型响应时，调度请求释放共享状态锁，允许读取和保存配置。保存会在宿主校验完成后再次核对 `revision`。已提交任务沿用提交时的检测参数，后续提交使用新参数。模型请求在途时，保存配置跳过逐条删除过期历史，避免占用回执落盘所需的状态锁。后续提交或后台维护按最新保留条数清理。调度恢复后按任务 ID 匹配结果，不能沿用等待前的列表下标。
 
-配置中的 `requestModel` 只指定指纹检测的请求模型。初检列表和复检方法分别由 `detectionMethods`（单方法时为 `detectionMethod`）和 `confirmationMethod` 决定。只有复检使用指纹的任务也会保留提交时的指纹模型和别名。
+配置中的 `requestModel` 指定指纹及新文本方法使用的请求模型，推理和计量 Key 同样取提交快照。旧音频／`top_p` 仍使用固定模型。显式手动 `candy`、`pelican` 任务不携带自动循环动作快照，强制关闭停用、移组、恢复及请求拒绝停用；它们不写循环结论或下一次时间。指纹即使手动也保留归组与循环结算。`detectionMethods` 和 `confirmationMethod` 继续兼容旧组合设置，不允许把鹈鹕带入自动触发。
 
 `manualRestoreOriginal` 控制账户列表单个和批量移回的目标。默认值为 `false`，使用指定正常分组。设为 `true` 时，页面使用 `api/move-original`，旧页面发出的 `api/move-normal` 请求会被拒绝。该设置独立于自动移回，不写入检测任务快照。
 
@@ -215,7 +218,7 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 | POST | `api/banks/downgrade` | `{confirm:"2.2.1", revision}` 等任务完成后清理多计划和扩展存储，为降级做准备 |
 | POST | `api/config/preview` | `{config}` 校验及补齐默认值，只预览 |
 | POST | `api/config` | `{config, revision}` 保存配置，拒绝覆盖冲突版本 |
-| POST | `api/submit` | `{accountIds, requestId}`，每批最多 500 个；循环开启时手动可跳过倒计时，使用统一指纹参数，完成后重算该账号周期。保留任务期间幂等重放 |
+| POST | `api/submit` | `{accountIds, requestId, method?}`，每批最多 500 个；显式方法为 `fingerprint`、`candy`、`pelican`。手动指纹保留归组及重计时，后两者只诊断。跨方法隔离幂等 ID，同账号仍共享在途互斥 |
 | GET | `api/jobs` / `api/report?id=...` | 任务列表及报告 |
 | GET | `api/progress?since=...&delta=1` | 无变化返回 `jobs=null`。响应带 `delta=true` 时按 ID 更新对应行。重启、增删或顺序变化时返回全量列表 |
 | POST | `api/cancel` | 可选 `{id, source}`；`source` 为 `manual`、`schedule`、`passive`、`error_code` 或 `cycle`，均省略时取消全部队列 |

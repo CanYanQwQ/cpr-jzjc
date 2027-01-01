@@ -33,7 +33,7 @@ pub enum Destination {
 }
 
 enum Trigger<'a> {
-    Manual(&'a BTreeSet<String>),
+    Manual(&'a BTreeSet<String>, Option<DetectionMethod>),
     Schedule(&'a Plan),
     Passive,
     Log,
@@ -207,6 +207,50 @@ impl Manager {
         self.progress.set_trigger(self.trigger_status());
     }
     async fn save_job(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
+        if self.jobs[i].0.test_count.is_some()
+            && !matches!(
+                self.jobs[i].0.disable_state.as_str(),
+                "attempting" | "disabled" | "failed"
+            )
+            && !matches!(
+                self.jobs[i].0.group_state.as_str(),
+                "attempting" | "moved" | "failed"
+            )
+            && serde_json::to_vec(&self.jobs[i].0).unwrap().len() > 240000
+        {
+            // Preserve the last durable evidence rather than dropping old
+            // rounds/rankings or retrying an oversized state write forever.
+            let id = self.jobs[i].0.id.clone();
+            let stored = host::state_get(host, "jobs", &id)
+                .await?
+                .ok_or_else(|| fault("任务记录超过存储上限且缺少已保存状态"))?;
+            let mut saved =
+                Job::from_stored(stored.value, now()).map_err(|_| fault("已有任务记录损坏"))?;
+            if !matches!(
+                saved.disable_state.as_str(),
+                "attempting" | "disabled" | "failed"
+            ) && !matches!(
+                saved.group_state.as_str(),
+                "attempting" | "moved" | "failed"
+            ) {
+                let reason = "任务记录达到存储上限，整批测试已终止，保留已保存证据；请减少测试次数或重试预算";
+                saved.finish("failed", "inconclusive", reason, now());
+                saved.disable_state = "none".into();
+                saved.disable_error = None;
+                saved.group_state = "none".into();
+                saved.group_error = None;
+                saved.attempts.push(Attempt {
+                    request_id: None,
+                    at: now(),
+                    error: Some(reason.into()),
+                    diagnostics: Some(ProbeDiagnostics {
+                        kind: "persistence_limit".into(),
+                        ..ProbeDiagnostics::default()
+                    }),
+                });
+                self.jobs[i] = (saved, Some(stored.version));
+            }
+        }
         let (j, v) = &mut self.jobs[i];
         match host::state_put(host, "jobs", &j.id, j, *v).await {
             Ok(version) => *v = Some(version),
@@ -459,7 +503,7 @@ impl Manager {
             let failure = j.attempts.last().and_then(|a| a.diagnostics.as_ref())
                 .and_then(|d| d.failure.as_ref()).filter(|_| j.status == "failed" || j.waiting_for_retry());
             let score = j.rounds.last().and_then(|r|r.score.as_ref());
-            json!({"id":j.id,"detectionMethod":j.config.methods()[0],"detectionMethods":j.config.methods(),"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"plan":j.plan.as_ref().map(|p|json!({"id":p.id,"name":p.name})),"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":score.map(|s|&s.prediction),"probability":score.and_then(|s|s.probability),"bankHash":j.bank_hash,"disableState":j.disable_state,"groupState":j.group_state,"triggerGroupVerified":j.trigger_group_verified,"triggerCode":j.trigger.as_ref().map(|t|&t.code),"failure":failure})
+            json!({"id":j.id,"detectionMethod":j.config.methods()[0],"detectionMethods":j.config.methods(),"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"plan":j.plan.as_ref().map(|p|json!({"id":p.id,"name":p.name})),"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"testCount":j.test_count,"testResults":j.test_results,"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":if matches!(j.config.detection_method, DetectionMethod::Candy | DetectionMethod::Pelican) {1} else {j.config.failure_retries.saturating_add(1)},"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":score.map(|s|&s.prediction),"probability":score.and_then(|s|s.probability),"bankHash":j.bank_hash,"disableState":j.disable_state,"groupState":j.group_state,"triggerGroupVerified":j.trigger_group_verified,"triggerCode":j.trigger.as_ref().map(|t|&t.code),"failure":failure})
         }).collect()
     }
     /// Decodes the job's bank into the in-process scoring cache (once per bank).
@@ -602,8 +646,10 @@ impl Manager {
         ids: Vec<String>,
         request: &str,
         busy_on_arrival: &BTreeSet<String>,
+        method: Option<DetectionMethod>,
     ) -> Result<Vec<String>, PluginFault> {
-        if self.cycle_enabled() {
+        let diagnostic = matches!(method, Some(DetectionMethod::Candy | DetectionMethod::Pelican));
+        if self.cycle_enabled() && !diagnostic {
             if request.is_empty()
                 || request.len() > 128
                 || ids.is_empty()
@@ -617,14 +663,20 @@ impl Manager {
                 .submit_cycle(host, &ids, request, busy_on_arrival)
                 .await;
         }
-        if self.jobs.iter().any(|(job, _)| job.cycle_unsettled()) {
+        if !diagnostic && self.jobs.iter().any(|(job, _)| job.cycle_unsettled()) {
             return Err(fault(
                 "自动循环仍有检测或移组待完成，请先处理后再使用旧检测",
             ));
         }
         let rows = host::accounts(host).await?;
-        self.submit_from(host, ids, request, Trigger::Manual(busy_on_arrival), &rows)
-            .await
+        self.submit_from(
+            host,
+            ids,
+            request,
+            Trigger::Manual(busy_on_arrival, method),
+            &rows,
+        )
+        .await
     }
     async fn submit_from(
         &mut self,
@@ -634,11 +686,18 @@ impl Manager {
         trigger: Trigger<'_>,
         rows: &[Account],
     ) -> Result<Vec<String>, PluginFault> {
-        if self.cycle_enabled() && !matches!(trigger, Trigger::Cycle | Trigger::CycleManual(_)) {
+        let diagnostic = matches!(
+            trigger,
+            Trigger::Manual(_, Some(DetectionMethod::Candy | DetectionMethod::Pelican))
+        );
+        if self.cycle_enabled()
+            && !diagnostic
+            && !matches!(trigger, Trigger::Cycle | Trigger::CycleManual(_))
+        {
             return Err(fault("自动循环已接管检测，请等待该账号到期"));
         }
         let (source, plan) = match trigger {
-            Trigger::Manual(_) => ("manual", None),
+            Trigger::Manual(_, _) => ("manual", None),
             Trigger::Schedule(p) => ("schedule", Some(p)),
             Trigger::Passive => ("passive", None),
             Trigger::Log => ("error_code", None),
@@ -656,14 +715,64 @@ impl Manager {
         let global = &self.control.config;
         let mut cfg = Config {
             detection: global.detection.clone(),
+            fingerprint_normal_tests: global.fingerprint_normal_tests,
+            fingerprint_recovery_tests: global.fingerprint_recovery_tests,
+            candy_normal_tests: global.candy_normal_tests,
+            candy_recovery_tests: global.candy_recovery_tests,
             retention_per_account: global.retention_per_account,
             passive: None,
             ..Config::default()
         };
-        if matches!(trigger, Trigger::Cycle | Trigger::CycleManual(_)) {
-            cfg.detection_method = DetectionMethod::Fingerprint;
+        let selected_method = match trigger {
+            Trigger::Manual(_, None)
+                if matches!(
+                    global.detection_method,
+                    DetectionMethod::Candy | DetectionMethod::Pelican
+                ) =>
+            {
+                return Err(fault("请通过手动测试菜单明确选择糖果或鹈鹕测试"));
+            }
+            Trigger::Manual(_, method) => method,
+            Trigger::Schedule(plan) => Some(plan.schedule.detection_method.unwrap_or_default()),
+            Trigger::Cycle => Some(
+                global
+                    .cycle
+                    .as_ref()
+                    .map(|cycle| cycle.detection_method)
+                    .unwrap_or_default(),
+            ),
+            Trigger::CycleManual(_) => Some(DetectionMethod::Fingerprint),
+            Trigger::Passive | Trigger::Log => {
+                if global
+                    .methods()
+                    .iter()
+                    .chain(global.confirmation_method.iter())
+                    .any(|method| {
+                        matches!(method, DetectionMethod::Candy | DetectionMethod::Pelican)
+                    })
+                {
+                    Some(DetectionMethod::Fingerprint)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(method) = selected_method {
+            if !matches!(trigger, Trigger::Manual(_, _)) && !method.automatic() {
+                return Err(fault("自动检测仅支持指纹或糖果测试"));
+            }
+            cfg.detection_method = method;
             cfg.detection_methods.clear();
             cfg.confirmation_method = None;
+        }
+        cfg.detection.normalize_fingerprint_rule();
+        let diagnostic = diagnostic
+            || source == "manual"
+                && matches!(
+                    cfg.detection_method,
+                    DetectionMethod::Candy | DetectionMethod::Pelican
+                );
+        if diagnostic || matches!(trigger, Trigger::Cycle | Trigger::CycleManual(_)) {
             cfg.auto_disable = false;
             cfg.auto_move_group = false;
             cfg.auto_restore = false;
@@ -674,6 +783,13 @@ impl Manager {
             cfg.normal_group_ids.clear();
             cfg.target_group_id.clear();
             cfg.pending_group_id.clear();
+        } else if cfg.uses_fingerprint() || cfg.detection_method == DetectionMethod::Candy {
+            // A configured destination is the user's explicit isolation target.
+            // Every new fingerprint source applies it after its final result.
+            cfg.auto_move_group = !cfg.target_group_id.is_empty();
+        }
+        if matches!(cfg.detection_method, DetectionMethod::Candy | DetectionMethod::Pelican) {
+            cfg.request_rejected_action = RequestRejectedAction::Continue;
         }
         // Auto-isolation also needs to recognize legacy accounts in the test group.
         if !cfg.move_before_detection && !cfg.auto_move_group {
@@ -688,7 +804,7 @@ impl Manager {
         if !cfg.auto_restore || cfg.restore_original {
             cfg.normal_group_ids.clear();
         }
-        if !cfg.uses_fingerprint() {
+        if matches!(cfg.detection_method, DetectionMethod::Audio | DetectionMethod::TopP) {
             cfg.request_model = ASTRA_MODEL.into();
         }
         cfg.validate(
@@ -712,20 +828,36 @@ impl Manager {
                 "j-{}",
                 &banks::hash(format!("{request}:{id}").as_bytes())[..32]
             );
+            let previous = format!(
+                "j-{}",
+                &banks::hash(format!("{source}:{request}:{id}").as_bytes())[..32]
+            );
             // Preserve replay IDs from older releases while separating new
             // requests by source, even if a manual request uses a schedule ID.
             let existing = if let Trigger::CycleManual(request) = trigger {
                 cycle::manual_job_id(request, id)
+            } else if self.jobs.iter().any(|(job, _)| {
+                job.id == previous
+                    && job.source == source
+                    && job.config.detection_method == cfg.detection_method
+            }) {
+                previous
             } else if self
                 .jobs
                 .iter()
-                .any(|(j, _)| j.id == legacy && j.source == source)
+                .any(|(j, _)| {
+                    j.id == legacy
+                        && j.source == source
+                        && j.config.detection_method == cfg.detection_method
+                })
             {
                 legacy
             } else {
                 format!(
                     "j-{}",
-                    &banks::hash(format!("{source}:{request}:{id}").as_bytes())[..32]
+                    &banks::hash(
+                        format!("{source}:{}:{request}:{id}", cfg.detection_method.key()).as_bytes()
+                    )[..32]
                 )
             };
             if self.control.job_ids.contains(&existing) {
@@ -733,7 +865,11 @@ impl Manager {
                 continue;
             }
             if self.account_busy(id)
-                || matches!(trigger, Trigger::Manual(busy) if busy.contains(id))
+                || self
+                    .cycle_store
+                    .get(id)
+                    .is_some_and(|record| record.job_id.is_some())
+                || matches!(trigger, Trigger::Manual(busy, _) if busy.contains(id))
             {
                 continue;
             }
@@ -742,7 +878,9 @@ impl Manager {
                 None => rows.iter().find(|a| a.id == *id),
             }
             .ok_or_else(|| fault(format!("账户已不存在：{id}")))?;
-            if a.schedule_blocked() {
+            if a.schedule_blocked()
+                || matches!(a.status.as_str(), "quota_paused" | "disabled")
+            {
                 continue;
             }
             if !a.supported || !a.enabled {
@@ -756,6 +894,21 @@ impl Manager {
             submitted.push(id.clone());
             let Some(a) = account else {
                 continue;
+            };
+            let recovery = self.recovery_test(&a);
+            let test_count = match cfg.detection_method {
+                DetectionMethod::Fingerprint => Some(if recovery {
+                    cfg.fingerprint_recovery_tests
+                } else {
+                    cfg.fingerprint_normal_tests
+                }),
+                DetectionMethod::Candy => Some(if recovery {
+                    cfg.candy_recovery_tests
+                } else {
+                    cfg.candy_normal_tests
+                }),
+                DetectionMethod::Pelican => Some(1),
+                _ => None,
             };
             let job = Job {
                 id: id.clone(),
@@ -811,6 +964,8 @@ impl Manager {
                 engine_commit: banks::engine_commit(),
                 identity: None,
                 rounds: vec![],
+                test_count,
+                test_results: vec![],
                 method_results: vec![],
                 samples: vec![],
                 challenges: vec![],
@@ -832,6 +987,55 @@ impl Manager {
         }
         self.insert_jobs(host, incoming, &submitted).await?;
         Ok(submitted)
+    }
+
+    fn recovery_test(&self, account: &Account) -> bool {
+        let config = &self.control.config;
+        if account.groups.iter().any(|group| {
+            (!config.target_group_id.is_empty() && group.id == config.target_group_id)
+                || config.cycle.as_ref().is_some_and(|cycle| {
+                    !cycle.degraded_group_id.is_empty() && group.id == cycle.degraded_group_id
+                })
+        }) {
+            return true;
+        }
+        let previous_cycle = self.cycle_store.get(&account.id).and_then(|record| {
+            match record.last_verdict.as_str() {
+                "degraded" => Some((record.last_result_at.unwrap_or_default(), true)),
+                "healthy" => Some((record.last_result_at.unwrap_or_default(), false)),
+                _ => None,
+            }
+        });
+        let previous_job = self.jobs
+            .iter()
+            .map(|(job, _)| job)
+            .filter(|job| {
+                job.account_id == account.id
+                    && job.status == "completed"
+                    && matches!(job.verdict.as_str(), "degraded" | "no_match")
+                    && (job.config.uses_fingerprint()
+                        || (job.config.detection_method == DetectionMethod::Candy
+                            && job.source != "manual"))
+            })
+            .max_by_key(|job| job.finished_at.unwrap_or(job.created_at))
+            .map(|job| {
+                (
+                    job.finished_at.unwrap_or(job.created_at),
+                    job.verdict == "degraded",
+                )
+            });
+        match (previous_cycle, previous_job) {
+            (Some(cycle), Some(job)) => {
+                if job.0 >= cycle.0 {
+                    job.1
+                } else {
+                    cycle.1
+                }
+            }
+            (Some(cycle), None) => cycle.1,
+            (None, Some(job)) => job.1,
+            (None, None) => false,
+        }
     }
     pub async fn cancel(
         &mut self,
@@ -1486,6 +1690,11 @@ impl Manager {
                     other.account_id == j.account_id
                         && other.id != j.id
                         && other.created_at >= j.created_at
+                        && !(other.source == "manual"
+                            && matches!(
+                                other.config.detection_method,
+                                DetectionMethod::Candy | DetectionMethod::Pelican
+                            ))
                 }) {
                     return Err(fault("账户已有更新的检测任务，请核对结果后手动移回"));
                 }
@@ -2299,9 +2508,14 @@ impl Manager {
         let score_unranked = score.as_ref().is_some_and(|s| s.results.is_empty());
         let method = j.current_method();
         let confirmation = j.confirming_method();
+        let test_index = j.test_index();
         j.rounds.push(Round {
             number: j.rounds.len() as u32 + 1,
             verdict: verdict.into(),
+            test_index,
+            output: None,
+            answer: None,
+            error: None,
             score,
             audio,
             method: Some(method),
@@ -2320,7 +2534,11 @@ impl Manager {
             .rounds
             .iter()
             .rev()
-            .take_while(|r| r.method.unwrap_or(method) == method && r.confirmation == confirmation)
+            .take_while(|r| {
+                r.method.unwrap_or(method) == method
+                    && r.confirmation == confirmation
+                    && r.test_index == j.test_index()
+            })
             .count() as u32;
         let exhausted = method_rounds
             >= j.config.confirmation_rounds + j.config.low_confidence_retries
@@ -2381,6 +2599,7 @@ impl Manager {
             self.progress
                 .phase(&j.id, "waiting_retest", json!({"nextAt":j.next_at}));
         }
+        j.settle_test_batch();
         self.save_probe_job(host, i).await
     }
 
@@ -2440,6 +2659,7 @@ impl Manager {
             };
             j.finish_detection(verdict, message, now());
         }
+        j.settle_test_batch();
         self.save_probe_job(host, i).await
     }
     /// Prepares one account for a model probe and returns the request task.
@@ -2489,10 +2709,11 @@ impl Manager {
                 job.challenges = crate::engine::challenges(job.config.challenges_per_round)?;
                 self.prepare_score(host, i).await?;
             } else {
-                let prompt = if method == DetectionMethod::TopP {
-                    "Reply with only OK."
-                } else {
-                    "Answer only AUDIO if there is an audio attachment, otherwise answer NONE."
+                let prompt = match method {
+                    DetectionMethod::Candy => crate::probes::CANDY_PROMPT,
+                    DetectionMethod::Pelican => crate::probes::PELICAN_PROMPT,
+                    DetectionMethod::TopP => "Reply with only OK.",
+                    _ => "Answer only AUDIO if there is an audio attachment, otherwise answer NONE.",
                 };
                 job.challenges = vec![Challenge {
                     id: format!("probe-{}", uuid::Uuid::new_v4()),
@@ -2574,10 +2795,15 @@ impl Manager {
         j.pending_probe = false;
         j.message = "已保存回答，等待校验".into();
         // JSON 转义也计入 250KB 存储限制；超限是明确失败，不能静默截断样本。
+        let output_limit = match j.current_method() {
+            DetectionMethod::Candy => crate::probes::CANDY_OUTPUT_LIMIT,
+            DetectionMethod::Pelican => crate::probes::PELICAN_OUTPUT_LIMIT,
+            _ => 32768,
+        };
         if j.pending_outcome
             .as_ref()
             .and_then(|o| o.text.as_ref())
-            .is_some_and(|text| text.len() > 32768)
+            .is_some_and(|text| text.len() > output_limit)
             || serde_json::to_vec(j).unwrap().len() > 240000
         {
             let outcome = j.pending_outcome.as_mut().unwrap();
@@ -2631,6 +2857,12 @@ impl Manager {
         }
         self.progress
             .phase(&self.jobs[i].0.id, "validating", json!({}));
+        if matches!(
+            j.current_method(),
+            DetectionMethod::Candy | DetectionMethod::Pelican
+        ) {
+            return self.finish_text_probe(host, i, outcome).await;
+        }
         let audio = outcome.diagnostics.audio;
         let top_p = outcome.diagnostics.top_p;
         let method = j.current_method();
@@ -2752,6 +2984,10 @@ impl Manager {
                 .last()
                 .and_then(|a| a.diagnostics.as_ref())
                 .is_some_and(|d| d.kind == "request_rejected")
+                && matches!(
+                    j.config.request_rejected_action,
+                    RequestRejectedAction::Continue
+                )
             {
                 j.message.push_str("；保留账户调度，等待下次自动检测");
             }
@@ -2768,8 +3004,94 @@ impl Manager {
                 .phase(&j.id, "waiting_retry", json!({"nextAt":j.next_at}));
             sampled = false;
         }
+        j.settle_test_batch();
         self.save_probe_job(host, i).await?;
         Ok(sampled)
+    }
+
+    async fn finish_text_probe(
+        &mut self,
+        host: &HostClient,
+        i: usize,
+        outcome: ProbeOutcome,
+    ) -> Result<bool, PluginFault> {
+        let j = &mut self.jobs[i].0;
+        let method = j.current_method();
+        let mut error = outcome.error;
+        let mut answer = None;
+        let mut output = outcome.text;
+        if error.is_none()
+            && (outcome.diagnostics.partial || outcome.diagnostics.kind != "completed")
+        {
+            error = Some("回答未完整结束，此次不参与判断".into());
+        }
+        let mut verdict = "inconclusive";
+        if error.is_none() {
+            match method {
+                DetectionMethod::Candy => {
+                    match output.as_deref().map(crate::probes::candy_answer) {
+                        Some(Ok(value)) => {
+                            answer = Some(value);
+                            verdict = if value == 21 { "no_match" } else { "degraded" };
+                        }
+                        Some(Err(reason)) => error = Some(reason),
+                        None => error = Some("糖果回答为空，此次不参与判断".into()),
+                    }
+                }
+                DetectionMethod::Pelican => {
+                    match output.as_deref().map(crate::probes::pelican_html) {
+                        Some(Ok(html)) => {
+                            output = Some(html);
+                            verdict = "generated";
+                        }
+                        Some(Err(reason)) => error = Some(reason),
+                        None => error = Some("未收到鹈鹕 HTML".into()),
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        j.pending_probe = false;
+        j.pending_outcome = None;
+        j.attempts.push(Attempt {
+            request_id: outcome.request_id,
+            at: outcome.at,
+            error: error.clone(),
+            diagnostics: Some(outcome.diagnostics),
+        });
+        let test_index = j.test_index();
+        j.rounds.push(Round {
+            number: j.rounds.len() as u32 + 1,
+            verdict: verdict.into(),
+            test_index,
+            output,
+            answer,
+            error: error.clone(),
+            audio: None,
+            method: Some(method),
+            top_p: None,
+            confirmation: false,
+            score: None,
+            finished_at: now(),
+        });
+        if let Some(error) = error {
+            j.finish("failed", "inconclusive", error, now());
+        } else if method == DetectionMethod::Pelican {
+            j.finish("completed", "generated", "HTML 已生成，等待人工查看", now());
+        } else {
+            j.finish_detection(
+                verdict,
+                if verdict == "degraded" {
+                    "糖果答案错误"
+                } else {
+                    "糖果答案正确"
+                },
+                now(),
+            );
+        }
+        j.settle_test_batch();
+        self.save_probe_job(host, i).await?;
+        Ok(false)
     }
 }
 

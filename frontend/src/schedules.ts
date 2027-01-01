@@ -15,7 +15,7 @@ export function useNormalGroupList(c: NormalGroups) {
 
 export function emptySchedule(): Config['schedule'] {
   return {
-    enabled: false, kind: 'interval', intervalMinutes: 1440, time: '03:00',
+    enabled: false, detectionMethod: 'fingerprint', kind: 'interval', intervalMinutes: 1440, time: '03:00',
     timezone: 'UTC', scope: 'filter', accountIds: [],
     filter: { plan: '', plans: [], group: '', groups: [], status: '', keyword: '' },
   }
@@ -38,6 +38,7 @@ export function normalizeSchedules(c: Config) {
   }
   c.schedule = emptySchedule()
   for (const p of c.schedules) {
+    p.schedule.detectionMethod ??= 'fingerprint'
     const f = p.schedule.filter
     if (!f.plans?.length) f.plans = f.plan ? [f.plan] : []
     if (!f.groups?.length) f.groups = f.group ? [f.group] : []

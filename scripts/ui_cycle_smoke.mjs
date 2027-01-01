@@ -34,6 +34,33 @@ try {
       groups:[{id:'group-current',name:'CPR业务组'}],
     }))
     f.cycle={enabled:false,firstEnabledAt:null,error:null,accounts:[]}
+    f.reports={}
+    if(location.search==='?result-preview'){
+      b.config.keyId=b.keys[0].id
+      const reports={fingerprint:structuredClone(f.report),...structuredClone(f.diagnosticReports)}
+      for(const [method,report] of Object.entries(reports)){
+        report.id='preview-'+method
+        report.accountId='acct-a'
+        report.accountName='alice@example.com'
+        report.config.detectionMethod=method
+        report.config.detectionMethods=[method]
+        report.config.confirmationMethod=null
+        if(method==='candy'){
+          const first={...report.rounds[0],number:1,testIndex:1,method,answer:21,verdict:'no_match',
+            output:'{"answer":21,"reason":"第一轮正确"}'}
+          report.rounds=[first,{...first,number:2,testIndex:2,answer:20,verdict:'degraded',
+            output:'{"answer":20,"reason":"第二轮错误，不被第一轮覆盖"}'}]
+          report.verdict='degraded'
+        }
+        if(method==='pelican')report.rounds[0].output='<!doctype html><html><head><style>@import "https://preview.invalid/font.css";@keyframes move{to{transform:translateX(20px)}}.bird{animation:move 2s infinite;background-image:url(https://preview.invalid/image.png)}</style><script>window.__previewExecuted=true</script></head><body onload="window.__previewExecuted=true"><svg class="bird" viewBox="0 0 160 90"><text x="10" y="40">预览隔离标记</text><circle cx="40" cy="60" r="8"><animate attributeName="cx" from="40" to="70" dur="2s" repeatCount="indefinite"/></circle><use href="https://preview.invalid/external.svg#bird"/></svg><img src="https://preview.invalid/image.png"><a href="https://preview.invalid/">外部链接</a></body></html>'
+        f.reports[report.id]=report
+        b.jobs.push({id:report.id,accountId:report.accountId,accountName:report.accountName,source:'manual',
+          detectionMethod:method,status:report.status,verdict:report.verdict,message:report.message,
+          createdAt:Date.now(),finishedAt:Date.now(),attemptCount:report.attempts.length,roundCount:report.rounds.length,
+          sampleCount:0,consecutive:0,prediction:null,probability:null,bankHash:report.bankHash,
+          disableState:'none',groupState:'none'})
+      }
+    }
     if(location.search==='?missing-target'){
       b.config.keyId=b.keys[0].id
       Object.assign(b.config.cycle,{enabled:true,fallbackGroupId:'group-fallback',degradedGroupId:'group-degraded',
@@ -89,8 +116,9 @@ try {
       else if(input.path==='api/accounts')result={accounts:f.accounts,nextOffset:null}
       else if(input.path==='api/cycle')result=f.cycle
       else if(input.path==='api/progress')result={revision:'cycle:'+f.revision,changed:true,dispatchReady:false,
-        jobs:[],nextDue:null,scheduleError:null,scheduleStates:{},errorTrigger:b.errorTrigger}
-      else if(input.path==='api/jobs')result={jobs:[],banks:b.banks,nextDue:null,scheduleError:null,scheduleStates:{}}
+        jobs:b.jobs,nextDue:null,scheduleError:null,scheduleStates:{},errorTrigger:b.errorTrigger}
+      else if(input.path==='api/jobs')result={jobs:b.jobs,banks:b.banks,nextDue:null,scheduleError:null,scheduleStates:{}}
+      else if(input.path==='api/report')result=f.reports[new URLSearchParams(input.query).get('id')]
       else if(input.path==='api/models')result={models:['gpt-6.1-sol','gpt-5.6-luna']}
       else if(input.path==='api/config'){
         const data=JSON.parse(input.body)
@@ -173,12 +201,25 @@ try {
   assert.equal(await page.getByRole('spinbutton',{name:'首次检测等待时间',exact:true}).inputValue(),'30')
   assert.equal(await page.getByRole('spinbutton',{name:'正常账号检测间隔',exact:true}).inputValue(),'30')
   assert.equal(await page.getByRole('spinbutton',{name:'降智账号复测间隔',exact:true}).inputValue(),'48')
+  for(const [label,value] of [['指纹正常检测次数','2'],['指纹降智恢复次数','3'],
+    ['糖果正常检测次数','2'],['糖果降智恢复次数','3']]){
+    const input=page.getByRole('spinbutton',{name:label,exact:true})
+    assert.equal(await input.inputValue(),value)
+    assert.equal(await input.getAttribute('min'),'1')
+    assert.equal(await input.getAttribute('max'),'10')
+  }
+  await page.getByLabel('自动循环检测方法',{exact:true}).click()
+  assert.deepEqual(await page.getByRole('option').allTextContents(),['指纹检测','糖果检测'])
+  await page.getByRole('option',{name:'糖果检测',exact:true}).click()
+  await select('自动循环检测方法','指纹检测')
   assert.match(await page.locator('section.cycle').innerText(),/每个账号独立计时/)
   assert.match(await page.locator('section.cycle').innerText(),/检测期间不移组/)
 
   await page.getByRole('switch',{name:'开启逐账号自动循环',exact:true}).locator('..').click()
   await select('检测使用的计量 Key',fixture.bootstrap.keys[0].name)
   await page.getByRole('spinbutton',{name:'首次检测等待时间',exact:true}).fill('17')
+  await page.getByRole('spinbutton',{name:'糖果正常检测次数',exact:true}).fill('4')
+  await page.getByRole('spinbutton',{name:'糖果降智恢复次数',exact:true}).fill('5')
   await select('正常账号检测间隔单位','小时')
   await page.getByRole('spinbutton',{name:'正常账号检测间隔',exact:true}).fill('0.75')
   await select('降智账号复测间隔单位','天（24小时）')
@@ -202,6 +243,9 @@ try {
   assert.deepEqual(saved.accountGroups,{'acct-a':['group-normal-a','group-normal-b']})
   assert.equal(saved.fallbackGroupId,'group-fallback')
   assert.equal(saved.degradedGroupId,'group-degraded')
+  assert.equal(saved.detectionMethod,'fingerprint')
+  assert.deepEqual(await page.evaluate(()=>[
+    window.__fixture.bootstrap.config.candyNormalTests,window.__fixture.bootstrap.config.candyRecoveryTests]),[4,5])
   assert.equal((await calls()).filter(c=>c.path==='api/submit').length,0)
   assert.deepEqual(await groupWrites(),[])
   assert.ok(await page.evaluate(()=>window.__fixture.accounts.every(a=>a.groups[0].id==='group-current')))
@@ -240,11 +284,13 @@ try {
   assert.match(await page.locator('.account-table').innerText(),/CPR当前分组/)
   assert.match(await page.locator('.account-table').innerText(),/插件正常目标：正常目标A、正常目标B/)
   assert.match(await page.locator('.account-table').innerText(),/插件正常目标：未配置账号兜底组（使用兜底）/)
-  assert.equal(await page.getByRole('button',{name:'检测',exact:true}).count(),3)
-  assert.ok((await Promise.all((await page.getByRole('button',{name:'检测',exact:true}).all()).map(button=>button.isEnabled()))).every(Boolean))
+  for(const method of ['指纹','糖果','鹈鹕']){
+    assert.equal(await button(method).count(),3)
+    assert.ok((await Promise.all((await button(method).all()).map(control=>control.isEnabled()))).every(Boolean))
+  }
   assert.equal(await button('一键检测（3）').isEnabled(),true)
   assert.equal((await calls()).filter(c=>c.path==='api/submit').length,0)
-  for(const viewport of [{width:1440,height:1050},{width:390,height:844}]){
+  for(const viewport of [{width:1440,height:1050},{width:390,height:844},{width:320,height:844}]){
     await page.setViewportSize(viewport)
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1))
     for(const name of ['刷新账户','一键检测（3）','检测所选（0）']){
@@ -252,19 +298,35 @@ try {
       assert.ok(box && box.x>=0 && box.x+box.width<=viewport.width+1 && box.height>=28,
         `manual toolbar clipped at ${viewport.width}: ${name} ${JSON.stringify(box)}`)
     }
+    for(const method of ['指纹','糖果','鹈鹕']){
+      const box=await button(method).first().boundingBox()
+      assert.ok(box && box.x>=0 && box.x+box.width<=viewport.width+1 && box.height>=28,
+        `manual method clipped at ${viewport.width}: ${method} ${JSON.stringify(box)}`)
+    }
     await page.getByText('参数已保存。',{exact:true}).waitFor({state:'hidden'})
     await page.evaluate(()=>window.scrollTo(0,0))
-    await page.screenshot({path:resolve(shots,viewport.width===1440?'cycle-accounts-desktop.png':'cycle-accounts-mobile.png'),fullPage:true})
+    await page.screenshot({path:resolve(shots,viewport.width===1440?'cycle-accounts-desktop.png':viewport.width===390?'cycle-accounts-mobile.png':'cycle-accounts-320.png'),fullPage:true})
   }
   await page.setViewportSize({width:1440,height:1050})
-  await button('检测').nth(2).click()
+  await button('指纹').nth(2).click()
   await confirm.waitFor()
   assert.match(await confirm.innerText(),/当前账号/)
   assert.match(await confirm.innerText(),/跳过首次等待、正常间隔和降智冷却/)
   await confirm.getByRole('button',{name:'加入检测队列',exact:true}).click()
   await confirm.waitFor({state:'hidden'})
   assert.deepEqual((await submissions()).map(s=>s.accountIds),[['acct-c']])
+  assert.equal((await submissions())[0].method,'fingerprint')
   assert.deepEqual(await groupWrites(),[])
+  for(const [label,method] of [['糖果','candy'],['鹈鹕','pelican']]){
+    await button(label).nth(2).click()
+    await confirm.waitFor()
+    const content=await confirm.innerText()
+    for(const text of ['仅诊断','不移组','不停用','不恢复'])assert.ok(content.includes(text),label+': '+text)
+    await confirm.getByRole('button',{name:'加入检测队列',exact:true}).click()
+    await confirm.waitFor({state:'hidden'})
+    assert.equal((await submissions()).at(-1).method,method)
+    assert.deepEqual(await groupWrites(),[])
+  }
 
   // One click spans filtered pages, ignores selection, and retains every checked account.
   await page.goto('http://plugin.test/?manual-filter')
@@ -272,7 +334,7 @@ try {
   for(const kind of ['queued','running','moving','disabled','unsupported','off-duty','quota-duty','quota-paused','outside']){
     await page.getByRole('textbox',{name:'搜索账户',exact:true}).fill('team-'+kind+'@example.com')
     await page.getByText('team-'+kind+'@example.com',{exact:true}).waitFor()
-    assert.equal(await button('检测').isDisabled(),true,kind+' must remain unavailable')
+    assert.equal(await button('指纹').isDisabled(),true,kind+' must remain unavailable')
     assert.equal(await button('一键检测（0）').isDisabled(),true,kind+' must be excluded from one click')
   }
   await page.getByRole('textbox',{name:'搜索账户',exact:true}).fill('')
@@ -361,6 +423,71 @@ try {
   assert.deepEqual(firstRetry.slice(1).flatMap(s=>s.accountIds),Array.from({length:1001},(_,i)=>'bulk-'+i))
   assert.deepEqual(await manualWrites(),['api/submit','api/submit','api/submit','api/submit','api/dispatch'])
 
+  // Three result categories stay account-local; generated markup is an isolated static document.
+  await page.goto('http://plugin.test/?result-preview')
+  const previewRequests=[]
+  page.on('request',request=>{if(request.url().includes('preview.invalid'))previewRequests.push(request.url())})
+  const headings=(await page.locator('.account-table th').allTextContents()).map(value=>value.trim())
+  assert.equal(headings.indexOf('最近历史'),headings.indexOf('账户状态')+1)
+  assert.equal(headings.indexOf('检测结果'),headings.indexOf('最近历史')+1)
+  const history=page.locator('.account-trend').first()
+  await history.waitFor()
+  assert.equal(await history.locator('button').count(),3)
+  assert.ok(await history.evaluate(element=>{
+    const box=element.getBoundingClientRect(),cell=element.closest('td').getBoundingClientRect()
+    return Math.abs(box.x+box.width/2-(cell.x+cell.width/2))<=2
+  }))
+  assert.ok(await history.locator('button').evaluateAll(controls=>controls.every(control=>{
+    const square=getComputedStyle(control,'::before')
+    return parseFloat(square.width)>=10 && parseFloat(square.width)===parseFloat(square.height)
+  })))
+  const expand=page.getByRole('button',{name:'展开 alice@example.com 检测结果',exact:true})
+  await expand.click()
+  const results=page.getByRole('region',{name:'检测结果详情',exact:true})
+  await results.waitFor()
+  assert.equal(await page.getByRole('dialog',{name:'检测报告',exact:true}).count(),0)
+  await results.getByRole('tab',{name:'糖果',exact:true}).click()
+  await results.getByText('糖果答题结果',{exact:true}).waitFor()
+  assert.match(await results.innerText(),/识别答案：21/)
+  await results.getByLabel('检测轮次',{exact:true}).click()
+  await page.getByRole('option',{name:/第2次.*第2轮/}).click()
+  assert.match(await results.innerText(),/识别答案：20/)
+  await results.getByText('第二轮错误，不被第一轮覆盖',{exact:false}).waitFor()
+  await results.getByRole('tab',{name:'鹈鹕',exact:true}).click()
+  const preview=results.locator('iframe[title="鹈鹕静态预览"]')
+  await preview.waitFor()
+  assert.equal(await preview.getAttribute('sandbox'),'')
+  assert.equal(await preview.getAttribute('referrerpolicy'),'no-referrer')
+  const source=await preview.getAttribute('srcdoc')
+  assert.ok(source.includes("script-src 'none'") && source.includes("connect-src 'none'"))
+  assert.doesNotMatch(source,/<script\b|\sonload=|preview\.invalid|<img\b|<a\b/i)
+  assert.ok(source.includes('@keyframes') && source.includes('<animate'))
+  assert.equal(await preview.evaluate(frame=>frame.contentDocument===null),true)
+  await page.frameLocator('iframe[title="鹈鹕静态预览"]').getByText('预览隔离标记',{exact:true}).waitFor()
+  await results.getByText('完整源码',{exact:true}).click()
+  assert.ok((await results.locator('.rpt-json pre').first().innerText()).includes('window.__previewExecuted=true'))
+  assert.equal(await page.evaluate(()=>window.__previewExecuted),undefined)
+  assert.deepEqual(previewRequests,[])
+  assert.deepEqual(await submissions(),[])
+  assert.deepEqual(await groupWrites(),[])
+  for(const width of [1440,390,320]){
+    await page.setViewportSize({width,height:900})
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'result overflow at '+width)
+    const box=await preview.boundingBox()
+    assert.ok(box && box.x>=0 && box.x+box.width<=width+1,'preview overflow at '+width)
+    await page.screenshot({path:resolve(shots,'method-results-'+width+'.png'),animations:'disabled',fullPage:true})
+  }
+  await results.getByRole('button',{name:'收起结果',exact:true}).focus()
+  await page.keyboard.press('Escape')
+  await results.waitFor({state:'hidden'})
+  assert.equal(await expand.evaluate(control=>control===document.activeElement),true)
+  await page.getByRole('button',{name:'展开 bob@example.com 检测结果',exact:true}).click()
+  await results.getByText('此账号尚无指纹检测记录。',{exact:true}).waitFor()
+  assert.equal(await results.locator('.prob-row').count(),0)
+  assert.equal(await results.locator('iframe').count(),0)
+  assert.deepEqual(previewRequests,[])
+  await page.setViewportSize({width:1440,height:1050})
+
   // A deleted account must not leave an invalid manual target impossible to clear.
   await page.goto('http://plugin.test/?missing-target')
   await page.getByRole('button',{name:'参数配置',exact:true}).click()
@@ -377,6 +504,7 @@ try {
     'read-only status','independent clocks survive configuration saves','manual bypasses all waiting states',
     'manual keeps live eligibility','one click filters across pages and preserves selection','selected remains separate',
     '500-account batches','partial retry keeps stable request IDs','retry opens when confirmation is disabled',
-    'submit all batches before dispatch',
+    'submit all batches before dispatch','three explicit manual methods','account-local result tabs and rounds',
+    'isolated static HTML CSS SVG preview','preview source is inert','preview keyboard and mobile layout',
     'desktop and mobile layout'],pageErrors:errors},null,2))
 } finally {await browser.close()}
