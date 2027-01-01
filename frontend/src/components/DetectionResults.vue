@@ -22,6 +22,7 @@ const recordOptions = computed(() => records.value.map(job => ({ value: job.id, 
 const currentJob = computed(() => props.jobs.find(job => job.id === selectedId.value))
 const currentRound = computed(() => report.value?.rounds[roundIndex.value])
 const roundMethod = computed(() => currentRound.value?.method ?? report.value?.config.detectionMethod)
+const removedAudio = computed(() => !!report.value && (usesDetectionMethod(report.value.config,'audio') || report.value.rounds.some(round => round.method==='audio' || round.audio != null)))
 const isActive = (value: string) => ['queued', 'running'].includes(value)
 const shownVerdict = (job: Job | Report) => job.status === 'completed' ? job.verdict : job.status
 const verdictTone = (value: string) => ({ degraded:'danger', suspected:'warning', low_confidence:'warning', inconclusive:'neutral', no_match:'success', queued:'info', running:'primary', failed:'warning', interrupted:'warning', cancelled:'neutral' } as Record<string,string>)[value] || 'neutral'
@@ -189,15 +190,16 @@ function diagText(value: NonNullable<Report['attempts'][number]['diagnostics']>)
           <span v-for="test in report.testResults" :key="test.index" class="pill" :class="'tone-'+verdictTone(test.verdict)" :title="test.error || date(test.finishedAt)">第 {{ test.index }} 次 · {{ test.error ? '请求失败' : verdict(test.verdict) }}</span>
         </div>
         <TriggerDetails v-if="report.trigger" :trigger="report.trigger" :source="report.source" :when="when(report.trigger.observedAt)" />
-        <div v-if="report.disableState==='failed'" class="notice tone-danger rpt-action"><CircleAlert :size="16" /><span>关闭调度操作失败：{{ report.disableError || '请检查宿主状态' }}</span><ZButton v-if="!cycleEnabled" size="small" :disabled="busy" :loading="pending==='retry-disable'" @click="emit('retryDisable',report.id)"><template #icon><RotateCcw :size="13" /></template>重试关闭调度</ZButton></div>
-        <div v-if="report.groupState==='failed'" class="notice tone-danger rpt-action"><CircleAlert :size="16" /><span>移组操作失败：{{ report.groupError || '请检查宿主状态' }}</span><ZButton v-if="!cycleEnabled || report.source==='cycle'" size="small" :disabled="busy" :loading="pending==='retry-group'" @click="emit('retryGroup',report.id)"><template #icon><RotateCcw :size="13" /></template>重试移入分组</ZButton></div>
+        <div v-if="report.disableState==='failed'" class="notice tone-danger rpt-action"><CircleAlert :size="16" /><span>关闭调度操作失败：{{ report.disableError || '请检查宿主状态' }}</span><ZButton v-if="!cycleEnabled && !removedAudio" size="small" :disabled="busy" :loading="pending==='retry-disable'" @click="emit('retryDisable',report.id)"><template #icon><RotateCcw :size="13" /></template>重试关闭调度</ZButton></div>
+        <div v-if="report.groupState==='failed'" class="notice tone-danger rpt-action"><CircleAlert :size="16" /><span>移组操作失败：{{ report.groupError || '请检查宿主状态' }}</span><ZButton v-if="(!cycleEnabled || report.source==='cycle') && !removedAudio" size="small" :disabled="busy" :loading="pending==='retry-group'" @click="emit('retryGroup',report.id)"><template #icon><RotateCcw :size="13" /></template>重试移入分组</ZButton></div>
         <section class="rpt-section">
           <dl v-if="report.methodResults?.length" class="rpt-kv"><div v-for="(result,index) in report.methodResults" :key="index"><dt>{{ result.confirmation ? '复检 · ' : '' }}{{ detectionMethodLabels[result.method] }}</dt><dd>{{ result.message }}</dd></div></dl>
           <div class="rpt-section-head">
-            <h3>{{ roundMethod==='pelican' ? '鹈鹕静态预览' : roundMethod==='candy' ? '糖果答题结果' : roundMethod==='audio' ? '音频检测依据' : roundMethod==='top_p' ? '上游 top_p' : currentRound && !currentRound.score ? '旧版检测记录' : rankingOnly ? '模型排名' : '模型概率' }}</h3>
+            <h3>{{ roundMethod==='pelican' ? '鹈鹕静态预览' : roundMethod==='candy' ? '糖果答题结果' : roundMethod==='audio' ? '音频检测依据（已移除）' : roundMethod==='top_p' ? '上游 top_p' : currentRound && !currentRound.score ? '旧版检测记录' : rankingOnly ? '模型排名' : '模型概率' }}</h3>
             <span v-if="currentRound?.score" class="rpt-families"><span v-for="family in currentRound.score.families" :key="family.family" class="pill tone-neutral">{{ family.display_name }} <b>{{ percent(family.probability) }}</b></span></span>
             <ZSelect v-if="report.rounds.length" v-model="roundIndex" class="rpt-round" :options="report.rounds.map((round,index)=>({value:index,label:`${round.testIndex ? '第'+round.testIndex+'次 · ' : ''}第${round.number}轮 · ${round.confirmation ? '复检 · ' : ''}${verdict(round.verdict)} · ${date(round.finishedAt)}`}))" aria-label="检测轮次" />
           </div>
+          <p v-if="roundMethod==='audio'" class="help">音频检测功能已移除，以下仅展示这条记录保存的历史依据。</p>
           <p v-if="currentRound?.error" class="notice tone-warning" role="status">{{ currentRound.error }}</p>
           <template v-if="currentRound?.score">
             <div class="prob-list"><div v-for="(result,index) in shownResults" :key="result.model" class="prob-row" :class="{top:index===0,degraded:reportDegraded.has(result.model)}">

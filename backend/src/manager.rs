@@ -208,6 +208,7 @@ impl Manager {
     }
     async fn save_job(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
         if self.jobs[i].0.test_count.is_some()
+            && !self.jobs[i].0.config.uses_audio()
             && !matches!(
                 self.jobs[i].0.disable_state.as_str(),
                 "attempting" | "disabled" | "failed"
@@ -233,7 +234,7 @@ impl Manager {
                 saved.group_state.as_str(),
                 "attempting" | "moved" | "failed"
             ) {
-                let reason = "任务记录达到存储上限，整批测试已终止，保留已保存证据；请减少测试次数或重试预算";
+                let reason = "任务记录超过可持久化上限，整批测试已终止，保留已保存证据；请减少测试次数或重试预算";
                 saved.finish("failed", "inconclusive", reason, now());
                 saved.disable_state = "none".into();
                 saved.disable_error = None;
@@ -292,7 +293,11 @@ impl Manager {
             let had_settings = r.value["config"].get("passive").is_some();
             self.control =
                 serde_json::from_value(r.value).map_err(|_| fault("插件状态格式错误"))?;
-            self.control.config.migrate_passive(had_settings);
+            if self.control.config.migrate_audio() {
+                self.control.config_revision += 1;
+            } else {
+                self.control.config.migrate_passive(had_settings);
+            }
             self.version = Some(r.version);
         } else {
             self.control = Control::default();
@@ -333,6 +338,8 @@ impl Manager {
         }
         for i in 0..self.jobs.len() {
             if self.jobs[i].0.status == "interrupted"
+                || self.jobs[i].0.status == "cancelled"
+                    && self.jobs[i].0.config.uses_audio()
                 || self.jobs[i].0.disable_state == "cancelled"
                 || self.jobs[i].0.group_state == "cancelled"
                 || self.jobs[i].0.disable_state == "failed"
@@ -529,6 +536,7 @@ impl Manager {
             return Err(fault("配置已由其他页面更新，请刷新后重试"));
         }
         config.retention_days = HISTORY_RETENTION_DAYS;
+        config.reject_audio().map_err(fault)?;
         // Even when explicitly sent as null, persist the current config format.
         config.passive.get_or_insert_default();
         config.migrate_schedule();
@@ -810,10 +818,7 @@ impl Manager {
         if !cfg.auto_restore || cfg.restore_original {
             cfg.normal_group_ids.clear();
         }
-        if matches!(
-            cfg.detection_method,
-            DetectionMethod::Audio | DetectionMethod::TopP
-        ) {
+        if cfg.detection_method == DetectionMethod::TopP && !cfg.uses_fingerprint() {
             cfg.request_model = ASTRA_MODEL.into();
         }
         cfg.validate(
@@ -1238,6 +1243,7 @@ impl Manager {
         compatible.cycle = None;
         compatible.schedules.clear();
         compatible.review_schedule_actions = false;
+        compatible.review_audio_removed = false;
         compatible.review_test_group = false;
         compatible.move_before_detection = false;
         compatible.auto_restore = false;
@@ -1664,6 +1670,9 @@ impl Manager {
         self.save_job(host, i).await
     }
     pub async fn move_group(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
+        if self.jobs[i].0.config.uses_audio() {
+            return Err(fault("音频检测功能已移除，旧任务不能执行移组"));
+        }
         if self.jobs[i].0.cycle.is_some() {
             return self.retry_cycle_group(host, i).await;
         }
@@ -1679,6 +1688,9 @@ impl Manager {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), PluginFault> {
         let job = &self.jobs[i].0;
+        if job.config.uses_audio() {
+            return Err(fault("音频检测功能已移除，旧任务不能执行移组"));
+        }
         let restore = job.should_restore_group();
         if !restore && (job.verdict != "degraded" || !job.config.auto_move_group) {
             return Err(fault("任务未满足已配置的移组条件"));
@@ -2470,7 +2482,7 @@ impl Manager {
     /// Grades the stored sample of one job. Probes never run here: a job
     /// reaches this method only with a validated sample ready for scoring.
     async fn score_ready(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
-        if !self.jobs[i].0.round_ready() {
+        if !self.jobs[i].0.active() || !self.jobs[i].0.round_ready() {
             return Ok(());
         }
         // Scoring starts only when the callback still holds a safe share of
@@ -2498,7 +2510,7 @@ impl Manager {
         };
         let j = &mut self.jobs[i].0;
         let verdict = j.classify(&score);
-        self.finish_round(host, i, verdict, Some(score), None).await
+        self.finish_round(host, i, verdict, Some(score)).await
     }
 
     async fn finish_round(
@@ -2507,7 +2519,6 @@ impl Manager {
         i: usize,
         verdict: &str,
         score: Option<Score>,
-        audio: Option<AudioSignal>,
     ) -> Result<(), PluginFault> {
         let j = &mut self.jobs[i].0;
         let score_unranked = score.as_ref().is_some_and(|s| s.results.is_empty());
@@ -2522,7 +2533,7 @@ impl Manager {
             answer: None,
             error: None,
             score,
-            audio,
+            audio: None,
             method: Some(method),
             confirmation,
             top_p: j
@@ -2704,6 +2715,9 @@ impl Manager {
             self.jobs[i].0.status = "running".into();
             self.jobs[i].0.message = "准备第一轮挑战".into();
             self.save_job(host, i).await?;
+            if !self.jobs[i].0.active() {
+                return Ok(None);
+            }
         }
         if self.jobs[i].0.challenges.is_empty() {
             self.progress
@@ -2718,9 +2732,7 @@ impl Manager {
                     DetectionMethod::Candy => crate::probes::CANDY_PROMPT,
                     DetectionMethod::Pelican => crate::probes::PELICAN_PROMPT,
                     DetectionMethod::TopP => "Reply with only OK.",
-                    _ => {
-                        "Answer only AUDIO if there is an audio attachment, otherwise answer NONE."
-                    }
+                    _ => return Err(fault("音频检测功能已移除，请重新选择检测方法")),
                 };
                 job.challenges = vec![Challenge {
                     id: format!("probe-{}", uuid::Uuid::new_v4()),
@@ -2729,6 +2741,9 @@ impl Manager {
                 }];
             }
             self.save_job(host, i).await?;
+            if !self.jobs[i].0.active() {
+                return Ok(None);
+            }
         }
         // 每一波都比较扣除收尾后的实际窗口，顺延不消耗采样尝试。
         let request_window = self.request_window.saturating_sub(reserve);
@@ -2753,6 +2768,9 @@ impl Manager {
         self.jobs[i].0.round_attempts += 1;
         self.jobs[i].0.message = format!("第{}轮，正在检测", self.jobs[i].0.rounds.len() + 1);
         self.save_job(host, i).await?;
+        if !self.jobs[i].0.active() {
+            return Ok(None);
+        }
         self.progress.phase(&self.jobs[i].0.id,"requesting",json!({"round":self.jobs[i].0.rounds.len()+1,"attempt":self.jobs[i].0.round_attempts,"challenge":self.jobs[i].0.samples.len()+1,"challengeCount":self.jobs[i].0.challenges.len(),"expectedCount":challenge.expected_count}));
         Ok(Some(ProbeTask {
             job: self.jobs[i].0.clone(),
@@ -2820,7 +2838,6 @@ impl Manager {
             outcome.permanent = true;
             // 本地存储上限不属于请求拒绝，不能继续重试或触发账户停用。
             outcome.diagnostics.kind = "persistence_limit".into();
-            outcome.diagnostics.audio = None;
             outcome.diagnostics.failure = None;
         }
         self.progress.phase(&j.id, "waiting_validation", json!({}));
@@ -2870,7 +2887,6 @@ impl Manager {
         ) {
             return self.finish_text_probe(host, i, outcome).await;
         }
-        let audio = outcome.diagnostics.audio;
         let top_p = outcome.diagnostics.top_p;
         let method = j.current_method();
         let (numbers, error) = if method != DetectionMethod::Fingerprint {
@@ -2914,23 +2930,13 @@ impl Manager {
             error: error.clone(),
             diagnostics: Some(outcome.diagnostics),
         });
-        if method == DetectionMethod::Audio
-            && let Some(signal) = audio
-        {
-            let verdict = match signal {
-                AudioSignal::Unsupported | AudioSignal::NotDetected => j.confirm_hit(true),
-                AudioSignal::TooShort | AudioSignal::Accepted => j.confirm_hit(false),
-            };
-            self.finish_round(host, i, verdict, None, audio).await?;
-            return Ok(false);
-        }
         if method == DetectionMethod::TopP && error.is_none() {
             let verdict = match top_p {
                 Some(0.98) => j.confirm_hit(true),
                 Some(1.0) => j.confirm_hit(false),
                 _ => "inconclusive",
             };
-            self.finish_round(host, i, verdict, None, None).await?;
+            self.finish_round(host, i, verdict, None).await?;
             return Ok(false);
         }
         let sampled;
@@ -3013,7 +3019,7 @@ impl Manager {
         }
         j.settle_test_batch();
         self.save_probe_job(host, i).await?;
-        Ok(sampled)
+        Ok(sampled && self.jobs[i].0.active())
     }
 
     async fn finish_text_probe(

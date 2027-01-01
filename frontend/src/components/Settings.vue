@@ -215,23 +215,26 @@ const confirmBeforeDetect = computed({ get: () => !cfg.value.skipDetectConfirm, 
 const editingId = ref<string|null>(null)
 const editing = computed(() => cfg.value.schedules?.find(p => p.id === editingId.value))
 const autoMethodOptions = [{value:'fingerprint',label:'指纹检测'},{value:'candy',label:'糖果检测'}]
-const methodOptions = (['fingerprint','audio','top_p'] as const).map(value => ({value, label: detectionMethodLabels[value]}))
+const methodOptions = (['fingerprint','top_p'] as const).map(value => ({value, label: detectionMethodLabels[value]}))
 const confirmationOptions = [{value: '', label: '不要求额外复检'}, ...methodOptions]
 const selectedMethods = computed(() => detectionMethodsOf(cfg.value))
-const methodHelp: Record<DetectionMethod, string> = {
+const methodHelp: Record<Exclude<DetectionMethod, 'audio'>, string> = {
   fingerprint: '发送数字挑战，按指纹库匹配结果判定。可在下方单独指定模型。',
-  audio: '发送 10 ms 的 demo.wav。完整回复 NONE 或明确拒绝音频计为命中，AUDIO 或 audio_too_short 计为未命中。',
   top_p: '发送文本请求，不指定 top_p。上游返回 0.98 计为命中，1.0 计为未命中，其他值或缺失时证据不足。',
   candy: '按糖果题的有效答案判定。手动仅诊断，自动循环和定时可用于账号处理。',
   pelican: '只支持手动生成 HTML 预览，结果由人工查看，不参与自动判定。',
 }
 const confirmationMethod = computed({
   get: () => cfg.value.confirmationMethod ?? '',
-  set: (value: DetectionMethod | '') => { cfg.value.confirmationMethod = value || undefined },
+  set: (value: DetectionMethod | '') => {
+    cfg.value.confirmationMethod = value || undefined
+    if (cfg.value.reviewAudioRemoved) cfg.value.reviewAudioRemoved = false
+  },
 })
 function setMethods(methods: DetectionMethod[]) {
   cfg.value.detectionMethod = methods[0]
   cfg.value.detectionMethods = methods.length > 1 ? methods : undefined
+  if (cfg.value.reviewAudioRemoved) cfg.value.reviewAudioRemoved = false
 }
 function toggleMethod(method: DetectionMethod) {
   const methods = selectedMethods.value
@@ -505,6 +508,11 @@ function save() {
         <ZButton type="primary" :loading="pending==='save'" :disabled="busy || importing" @click="save"><template #icon><Save :size="15" /></template>保存全部参数</ZButton>
       </div>
     </header>
+
+    <div v-if="cfg.reviewAudioRemoved" class="notice tone-info audio-migration-notice" role="status">
+      <Info :size="15" /><span>音频检测功能已移除，受影响的被动检测、日志触发和传统定时计划已暂停；逐账号自动循环不受影响。请在「降智检测」选择可用方法，核对原有处理设置后按需重新开启。旧音频检测历史仍可查看。</span>
+      <ZButton size="small" variant="text" @click="cfg.reviewAudioRemoved=false">已核对，保存后关闭提示</ZButton>
+    </div>
 
     <nav class="section-nav" aria-label="参数分区">
       <div v-for="group in sectionGroups" :key="group.label" class="nav-group" role="group" :aria-label="group.label">
@@ -1140,6 +1148,8 @@ function save() {
 
 .legacy-controls { border: 0; margin: 0; padding: 0; min-width: 0; }
 .legacy-controls:disabled { opacity: .6; }
+.audio-migration-notice { grid-column:1/-1; flex-wrap:wrap; }
+.audio-migration-notice>span { flex-basis:260px; }
 .cycle { --icon-color: #087f8c; }
 .cycle-step { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--separator); }
 .cycle-step h4 { display: flex; align-items: center; gap: 9px; margin: 0 0 12px; font-size: 15px; color: var(--label); }

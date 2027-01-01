@@ -1,6 +1,4 @@
-use crate::domain::{
-    Account, AudioSignal, DetectionMethod, Group, Identity, ProbeFailure, TriggerCode,
-};
+use crate::domain::{Account, DetectionMethod, Group, Identity, ProbeFailure, TriggerCode};
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::{
@@ -607,53 +605,6 @@ fn model_execute_request(account_id: &str, key_id: &str, model: &str) -> ModelEx
     }
 }
 
-// A generic invalid_value can refer to any parameter. Only match the model's
-// explicit modality rejection or the specific short-clip validation result.
-fn audio_error(code: Option<&str>, message: &str) -> Option<AudioSignal> {
-    let message = message.trim().trim_end_matches('.');
-    if code == Some("audio_too_short")
-        || message.eq_ignore_ascii_case("The audio input is too short")
-    {
-        Some(AudioSignal::TooShort)
-    } else if message.eq_ignore_ascii_case("Audio input is not supported by this model")
-        || code == Some("audio_input_not_supported")
-    {
-        Some(AudioSignal::Unsupported)
-    } else {
-        None
-    }
-}
-
-fn audio_fault(e: &PluginFault) -> Option<AudioSignal> {
-    if fault_status(e).is_some_and(|status| !matches!(status, 200 | 400 | 422)) {
-        return None;
-    }
-    let details = e.details.as_ref().unwrap_or(&Value::Null);
-    let provider = &details["provider"];
-    let code = provider["code"]
-        .as_str()
-        .or_else(|| details["code"].as_str());
-    if let Some(signal) = audio_error(code, &e.message) {
-        return Some(signal);
-    }
-    // RPC v9 carries the raw HTTP response separately from the provider details.
-    let from_json = |data: &Value| {
-        let error = data
-            .get("error")
-            .or_else(|| data.pointer("/response/error"))
-            .unwrap_or(data);
-        audio_error(
-            error["code"].as_str(),
-            error["message"].as_str().unwrap_or_default(),
-        )
-    };
-    from_json(&json_field(&provider["raw_upstream_error"])).or_else(|| {
-        let response = e.response.as_ref()?;
-        let data = serde_json::from_slice(&response.body).ok()?;
-        from_json(&data)
-    })
-}
-
 pub async fn execute(
     host: &HostClient,
     job: &crate::domain::Job,
@@ -664,8 +615,20 @@ pub async fn execute(
 ) -> Result<ExecutionResult, Box<ExecutionError>> {
     let cfg = &job.config;
     let method = job.current_method();
+    if method == DetectionMethod::Audio {
+        return Err(Box::new(ExecutionError {
+            request_id: None,
+            message: "音频检测功能已移除".into(),
+            permanent: true,
+            diagnostics: crate::domain::ProbeDiagnostics {
+                method: Some(method),
+                kind: "feature_removed".into(),
+                ..crate::domain::ProbeDiagnostics::default()
+            },
+        }));
+    }
     let model = match method {
-        DetectionMethod::Audio | DetectionMethod::TopP => crate::domain::ASTRA_MODEL,
+        DetectionMethod::TopP => crate::domain::ASTRA_MODEL,
         _ => &cfg.request_model,
     };
     let mut stream = None;
@@ -688,20 +651,7 @@ pub async fn execute(
             .min(u128::from(u64::MAX)) as u64
     });
     let request = async {
-        let body = if method == DetectionMethod::Audio {
-            use base64::{Engine as _, engine::general_purpose::STANDARD};
-            let wav = STANDARD.encode(include_bytes!("../../demo.wav"));
-            json!({
-                "model": model,
-                "input": [{"role":"user","content":[
-                    {"type":"input_audio","audio_url":format!("data:audio/wav;base64,{wav}")},
-                    {"type":"input_text","text":prompt}
-                ]}],
-                "instructions": "Answer concisely.",
-                "stream": true,
-                "store": false
-            })
-        } else if method == DetectionMethod::TopP {
+        let body = if method == DetectionMethod::TopP {
             // Leave top_p unset so the response reflects the upstream default.
             json!({
                 "model": model,
@@ -832,34 +782,6 @@ pub async fn execute(
         ),
         failure: None,
     };
-    if method == DetectionMethod::Audio && !progress.is_cancelled(&job.id) {
-        let signal = match &result {
-            Ok(Err(e)) => response.audio.or_else(|| audio_fault(e)),
-            Ok(Ok(())) if kind == "completed" => response.text().and_then(|text| {
-                let reply = text.trim();
-                if reply.eq_ignore_ascii_case("AUDIO") {
-                    Some(AudioSignal::Accepted)
-                } else if reply.eq_ignore_ascii_case("NONE") {
-                    Some(AudioSignal::NotDetected)
-                } else {
-                    None
-                }
-            }),
-            _ => None,
-        };
-        if let Some(signal) = signal {
-            return Ok(ExecutionResult {
-                request_id,
-                text: None,
-                diagnostics: crate::domain::ProbeDiagnostics {
-                    audio: Some(signal),
-                    kind: "audio".into(),
-                    partial: false,
-                    ..diagnostics
-                },
-            });
-        }
-    }
     if method == DetectionMethod::TopP
         && kind == "completed"
         && !matches!(&result, Ok(Err(_)))
@@ -992,11 +914,7 @@ pub async fn execute(
                 .take(240)
                 .collect()
         } else if message == "模型回答为空或缺少有效正文" {
-            if method == DetectionMethod::Audio {
-                "未收到明确的音频检测信号".into()
-            } else {
-                message
-            }
+            message
         } else {
             "模型请求失败或未完整结束，请检查宿主请求记录".into()
         },
@@ -1013,7 +931,6 @@ pub async fn execute(
 /// Terminal snapshots replace deltas so retransmitted text is not counted twice.
 #[derive(Default)]
 struct StreamResponse {
-    audio: Option<AudioSignal>,
     top_p: Option<f64>,
     received_bytes: usize,
     pending: Vec<u8>,
@@ -1127,10 +1044,6 @@ impl StreamResponse {
                     .or_else(|| value.pointer("/response/error"))
                     .unwrap_or(&value);
                 let code = failure_token(&error["code"]);
-                self.audio = audio_error(
-                    code.as_deref(),
-                    error["message"].as_str().unwrap_or_default(),
-                );
                 let retry_header = |name: &str| {
                     [&error["headers"][name], &value["headers"][name]]
                         .into_iter()
@@ -1285,41 +1198,6 @@ mod tests {
             vec![TriggerCode::Upstream("server_is_overloaded".into())]
         );
         assert!(parse_request_log(&json!({"accountId":"a"})).is_none());
-    }
-
-    #[test]
-    fn audio_fault_requires_specific_evidence() {
-        let mut error = fault("Invalid upstream request.");
-        error.http_status = Some(400);
-        error.details = Some(json!({"provider":{"code":"invalid_value"}}));
-        assert_eq!(audio_fault(&error), None);
-        let bytes = br#"{"error":{"code":"invalid_value","message":"Audio input is not supported by this model."}}"#;
-        error.http_status = None;
-        error.response = Some(Box::new(gateway_plugin_sdk::FaultResponse {
-            status: 400,
-            content_type: None,
-            headers: vec![],
-            body: bytes.to_vec(),
-        }));
-        assert_eq!(audio_fault(&error), Some(AudioSignal::Unsupported));
-        error.response.as_mut().unwrap().status = 403;
-        assert_eq!(audio_fault(&error), None);
-        error.response = None;
-        error.details = Some(json!({"provider":{"code":"audio_too_short"}}));
-        assert_eq!(audio_fault(&error), Some(AudioSignal::TooShort));
-    }
-
-    #[test]
-    fn audio_errors_survive_fragmented_sse_without_exposing_content() {
-        let mut response = StreamResponse::default();
-        response
-            .sse(br#"data: {"type":"error","error":{"code":"invalid_value","message":"Audio "#)
-            .unwrap();
-        let error = response
-            .sse(b"input is not supported by this model.\"}}\n\n")
-            .unwrap_err();
-        assert_eq!(response.audio, Some(AudioSignal::Unsupported));
-        assert!(!error.message.contains("Audio input"));
     }
 
     #[test]

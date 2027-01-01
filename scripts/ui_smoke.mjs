@@ -37,6 +37,12 @@ try {
     if(location.href==='about:srcdoc')return
     f.revision=1
     if(location.search==='?migration')Object.assign(f.bootstrap.config,{reviewScheduleActions:true,autoMoveGroup:false})
+    if(location.search==='?audio-removed'){
+      Object.assign(f.bootstrap.config,{reviewAudioRemoved:true,triggerPaused:true,detectionMethod:'fingerprint'})
+      f.bootstrap.config.passive.enabled=false
+      f.bootstrap.config.schedule.enabled=false
+      for(const plan of f.bootstrap.config.schedules??[])plan.schedule.enabled=false
+    }
     if(location.search==='?original') {
       for(const i of [0,2,3]) {
         f.accounts[i].groups=[f.bootstrap.groups.find(g=>g.id==='group-degraded')]
@@ -298,6 +304,17 @@ try {
   await page.getByRole('button',{name:'保存全部参数'}).click()
   await page.waitForFunction(()=>window.__fixture.bootstrap.config.reviewScheduleActions===false)
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.autoMoveGroup),false)
+  await page.goto('http://plugin.test/?audio-removed')
+  await page.getByText(/音频检测功能已移除/).first().waitFor()
+  assert.equal(await page.evaluate(()=>window.__calls.filter(call=>call.method==='POST').length),0)
+  await page.getByRole('button',{name:'参数配置',exact:true}).click()
+  await page.getByRole('button',{name:'已核对，保存后关闭提示',exact:true}).click()
+  await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
+  await page.getByText('参数已保存。',{exact:true}).waitFor()
+  assert.equal(await page.evaluate(()=>!!window.__fixture.bootstrap.config.reviewAudioRemoved),false)
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.passive.enabled),false)
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPaused),true)
+  assert.ok(await page.evaluate(()=>window.__fixture.bootstrap.config.schedules.every(plan=>!plan.schedule.enabled)))
   await page.setViewportSize({width:1440,height:1050})
   await page.goto('http://plugin.test/?group-badges')
   const groupBadges=page.locator('tbody tr').first().locator('.tag-list .group-pill')
@@ -529,7 +546,7 @@ try {
   await page.getByRole('dialog',{name:'开始账户检测',exact:true}).getByText('user@example.com',{exact:true}).waitFor()
   await page.screenshot({path:resolve(shots,'confirm.png'),animations:'disabled'})
   await page.getByRole('button',{name:'加入检测队列',exact:true}).click()
-  await page.getByText('检测任务已保存，已请求立即执行。').waitFor()
+  await page.getByText('已提交 1 个账户的指纹检测。已请求立即执行。',{exact:true}).waitFor()
   assert.deepEqual(await page.evaluate(()=>window.__calls.filter(c=>['api/submit','api/dispatch'].includes(c.path)).map(c=>[c.method,c.path])),[['POST','api/submit'],['POST','api/dispatch']])
   assert.equal(await page.evaluate(()=>window.__randomUuidFallback),true)
   await page.getByRole('textbox',{name:'搜索账户',exact:true}).fill('')
@@ -640,20 +657,20 @@ try {
   await toggleOptions('定时分组筛选',['未分组','测试组'])
   await selectSection('rules')
   const method=page.getByRole('group',{name:'旧版组合检测方法（兼容已有设置）',exact:true})
-  const audio=method.getByRole('checkbox',{name:'音频检测'})
   const fingerprint=method.getByRole('checkbox',{name:'指纹检测'})
   const topP=method.getByRole('checkbox',{name:'top_p 检测',exact:true})
   const fingerprintModel=page.getByRole('textbox',{name:'指纹检测模型',exact:true})
   const toggleMethod=async control=>control.locator('..').click()
   assert.ok(await fingerprint.isChecked() && await fingerprint.isDisabled())
-  await method.getByText(/10 ms 的 demo.wav/).waitFor()
+  assert.equal(await method.getByRole('checkbox',{name:/音频/}).count(),0)
+  assert.equal(await method.getByText(/demo.wav|input_audio/).count(),0)
   await method.getByText(/上游返回 0.98 计为命中/).waitFor()
-  assert.equal(await method.getByText('gpt-6.3-astra',{exact:true}).count(),2)
+  assert.equal(await method.getByText('gpt-6.3-astra',{exact:true}).count(),1)
   const fingerSection=page.getByText('指纹检测参数',{exact:true})
   const commonSection=page.getByText('通用设置',{exact:true})
   assert.equal(await page.locator('.rule-fold[open]').count(),0)
-  await method.getByText(/10 ms 的 demo.wav/).click()
-  assert.ok(await audio.isChecked() && await fingerprint.isChecked())
+  await toggleMethod(topP)
+  assert.ok(await topP.isChecked() && await fingerprint.isChecked())
   await fingerprint.press('Space')
   assert.equal(await fingerprint.isChecked(),false)
   await fingerSection.click()
@@ -669,9 +686,9 @@ try {
   assert.equal(await fingerprintModel.inputValue(),'gpt-5.6-luna')
   await fingerprintModel.fill('my-fingerprint')
   await method.getByText('my-fingerprint',{exact:true}).waitFor()
-  assert.equal(await method.getByText('gpt-6.3-astra',{exact:true}).count(),2)
+  assert.equal(await method.getByText('gpt-6.3-astra',{exact:true}).count(),1)
   assert.equal(await fingerprint.isChecked(),false)
-  await page.screenshot({path:resolve(shots,'audio-settings.png'),fullPage:true})
+  await page.screenshot({path:resolve(shots,'top-p-fingerprint-settings.png'),fullPage:true})
   await fingerSection.click()
   assert.equal(await fingerprintModel.isVisible(),false)
   assert.ok(await page.getByText('连续确认轮数',{exact:true}).isVisible())
@@ -684,10 +701,11 @@ try {
   assert.ok(await fingerprintModel.evaluate(el=>document.activeElement===el))
   assert.equal(await fingerprintModel.inputValue(),'my-fingerprint')
   await commonSection.click()
-  await topP.locator('../..').click({position:{x:6,y:6}})
-  assert.ok(await topP.isChecked())
-  await toggleMethod(audio)
   assert.ok(await topP.isChecked() && await topP.isDisabled())
+  await page.getByLabel('确认降智前的复检方法',{exact:true}).click()
+  assert.equal(await page.getByRole('option',{name:/音频/}).count(),0)
+  await page.keyboard.press('Escape')
+  await page.getByRole('listbox').waitFor({state:'hidden'})
   await toggleOptions('确认降智前的复检方法',['指纹检测'])
   assert.equal(await fingerprint.isChecked(),false)
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
@@ -829,9 +847,7 @@ try {
   assert.equal(await page.getByText('未降智时自动移回',{exact:true}).count(),0)
   await selectSection('rules')
 
-  await toggleMethod(audio)
   await toggleMethod(topP)
-  await page.getByRole('button',{name:'上移音频检测',exact:true}).click()
   await page.getByRole('button',{name:'上移top_p 检测',exact:true}).click()
   await toggleOptions('确认降智前的复检方法',['top_p 检测'])
   await selectSection('schedule')
@@ -842,7 +858,7 @@ try {
   assert.ok(plans.every(p=>!('autoRestore' in p)))
   assert.ok(plans.every(p=>!('detection' in p)))
   const shared=await page.evaluate(()=>window.__fixture.bootstrap.config)
-  assert.deepEqual(shared.detectionMethods,['audio','top_p','fingerprint'])
+  assert.deepEqual(shared.detectionMethods,['top_p','fingerprint'])
   assert.equal(shared.confirmationMethod,'top_p')
   assert.deepEqual(shared.normalGroupIds,['group-normal'])
   assert.equal(plans[0].schedule.detectionMethod??'fingerprint','fingerprint')
@@ -922,10 +938,11 @@ try {
   })
   await reportButton.first().click()
   await reportReady()
-  await reportDialog.getByText('音频检测依据',{exact:true}).waitFor()
+  await reportDialog.getByText('音频检测依据（已移除）',{exact:true}).waitFor()
+  assert.equal(await reportDialog.getByRole('button',{name:/重试.*(?:调度|分组)/}).count(),0)
   await reportDialog.getByText('配置快照与版本',{exact:true}).click()
   assert.match(await reportDialog.innerText(),/audio_too_short/)
-  assert.match(await reportDialog.innerText(),/demo.wav · 10 ms/)
+  assert.match(await reportDialog.innerText(),/功能已移除/)
   assert.doesNotMatch(await reportDialog.innerText(),/旧版检测记录|模型排名|置信度|模型概率/)
   await closeReport()
   await page.evaluate(()=>{
@@ -937,7 +954,7 @@ try {
   })
   await reportButton.first().click()
   await reportReady()
-  await reportDialog.getByText('音频检测依据',{exact:true}).waitFor()
+  await reportDialog.getByText('音频检测依据（已移除）',{exact:true}).waitFor()
   assert.match(await reportDialog.innerText(),/模型回复 NONE，未识别到音频附件/)
   await reportDialog.getByText('请求记录（1）',{exact:true}).click()
   assert.match(await reportDialog.innerText(),/正文 4 B · 流数据 8\.6 KB/)
@@ -947,7 +964,7 @@ try {
     const r=f.report
     r.attempts=f.originalReport.attempts
     r.verdict=f.originalReport.verdict
-    r.config={...f.originalReport.config,detectionMethod:'top_p',detectionMethods:['top_p','audio'],confirmationMethod:'audio',requestModel:'gpt-6.3-astra'}
+    r.config={...f.originalReport.config,detectionMethod:'top_p',detectionMethods:['top_p','fingerprint'],confirmationMethod:'fingerprint',requestModel:'gpt-6.3-astra'}
     r.rounds=[{...r.rounds[0],method:'top_p',audio:undefined,topP:0.98,verdict:'degraded'}]
     r.methodResults=[{method:'top_p',confirmation:false,verdict:'degraded',message:'命中降智信号'}]
   })
@@ -1412,7 +1429,7 @@ try {
     await dialog.getByRole('button',{name:'取消',exact:true}).click()
     await dialog.waitFor({state:'hidden'})
     await detect.last().click()
-    const toast=tall.getByRole('status').filter({hasText:'检测任务已保存'})
+    const toast=tall.getByRole('status').filter({hasText:'已提交 1 个账户的指纹检测。已请求立即执行。'})
     await toast.waitFor()
     await page.waitForTimeout(500)
     assert.equal(await dialog.count(),0)

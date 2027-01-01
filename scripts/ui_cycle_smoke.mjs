@@ -29,7 +29,9 @@ const browser=await chromium.launch({headless:true,args:['--no-sandbox']})
 try {
   const page=await browser.newPage({viewport:{width:1440,height:1050}})
   const errors=[]
+  const previewRequests=[]
   page.on('pageerror',error=>errors.push(error.message))
+  page.on('request',request=>{if(request.url().includes('preview.invalid'))previewRequests.push(request.url())})
   await page.addInitScript(f=>{
     if(location.pathname==='/official-host.html'
       || (location.href==='about:srcdoc' && window.name!=='cpr-official-frame'))return
@@ -218,6 +220,60 @@ try {
         `${labels[index]} unreadable: ${JSON.stringify(box)}`)
     }
   }
+  // Match CPR's real opaque srcdoc host and its exact restrictive resource policy.
+  const officialConsole=[]
+  const recordCsp=message=>{
+    if(/Content Security Policy|Refused to (?:frame|load|execute|apply)/i.test(message.text()))officialConsole.push(message.text())
+  }
+  page.on('console',recordCsp)
+  await page.goto('http://plugin.test/official-host.html')
+  const officialHost=page.locator('iframe[name="cpr-official-frame"]')
+  assert.equal(await officialHost.getAttribute('sandbox'),'allow-scripts')
+  assert.equal(await officialHost.getAttribute('referrerpolicy'),'no-referrer')
+  assert.equal(await officialHost.evaluate(frame=>frame.contentDocument===null),true)
+  const official=page.frameLocator('iframe[name="cpr-official-frame"]')
+  await official.getByRole('button',{name:'展开 alice@example.com 检测结果',exact:true}).click()
+  const officialResults=official.getByRole('region',{name:'检测结果详情',exact:true})
+  await officialResults.getByRole('tab',{name:'鹈鹕',exact:true}).click()
+  const hostedPreview=officialResults.locator('iframe[title="鹈鹕静态预览"]')
+  await hostedPreview.waitFor()
+  await hostedPreview.scrollIntoViewIfNeeded()
+  const hostedFrame=official.frameLocator('iframe[title="鹈鹕静态预览"]')
+  try {
+    await hostedFrame.getByText('预览隔离标记',{exact:true}).waitFor({timeout:8000})
+  } catch(error) {
+    console.log(JSON.stringify({officialHostPreview:'blocked',console:officialConsole,
+      csp:await official.locator('body').evaluate(()=>window.__cspViolations)},null,2))
+    await page.screenshot({path:resolve(shots,'official-host-preview-blocked.png'),fullPage:true})
+    throw error
+  }
+  assert.equal(await hostedPreview.getAttribute('sandbox'),'')
+  assert.equal(await hostedPreview.evaluate(frame=>frame.contentDocument===null),true)
+  const isolation=await hostedFrame.locator('body').evaluate(()=>{
+    let parentDenied=false,topDenied=false
+    try {void window.parent.codexProxyPlugin} catch {parentDenied=true}
+    try {void window.top.document} catch {topDenied=true}
+    return {ownBridge:typeof window.codexProxyPlugin,parentDenied,topDenied,ran:window.__previewExecuted??false}
+  })
+  assert.deepEqual(isolation,{ownBridge:'undefined',parentDenied:true,topDenied:true,ran:false})
+  const motion=await hostedFrame.locator('svg.bird').evaluate(async element=>{
+    const before=getComputedStyle(element).transform
+    await new Promise(resolve=>setTimeout(resolve,120))
+    const style=getComputedStyle(element),box=element.getBoundingClientRect()
+    return {before,after:style.transform,name:style.animationName,width:box.width,height:box.height}
+  })
+  assert.equal(motion.name,'move')
+  assert.notEqual(motion.before,motion.after,'CSS animation must advance under the real host CSP')
+  assert.ok(motion.width>0 && motion.height>0,'static SVG must be visibly rendered')
+  assert.deepEqual(await official.locator('body').evaluate(()=>window.__cspViolations),[])
+  assert.deepEqual(officialConsole,[])
+  assert.deepEqual(previewRequests,[])
+  assert.equal(await official.locator('body').evaluate(()=>window.__calls.filter(call=>call.method==='POST').length),0)
+  await page.screenshot({path:resolve(shots,'official-host-pelican-preview.png'),fullPage:true,animations:'disabled'})
+  console.log(JSON.stringify({ui:'official host preview passed',opaqueHost:true,opaquePreview:true,
+    bridgeInjectedIntoPreview:false,cssAnimationAdvanced:true,externalRequests:previewRequests,cspViolations:officialConsole}))
+  page.off('console',recordCsp)
+
   await page.goto('http://plugin.test/')
   await page.getByText('alice@example.com',{exact:true}).first().waitFor()
   assert.equal((await calls()).filter(c=>c.method==='POST').length,0)
@@ -451,8 +507,6 @@ try {
 
   // Three result categories stay account-local; generated markup is an isolated static document.
   await page.goto('http://plugin.test/?result-preview')
-  const previewRequests=[]
-  page.on('request',request=>{if(request.url().includes('preview.invalid'))previewRequests.push(request.url())})
   const headings=(await page.locator('.account-table th').allTextContents()).map(value=>value.trim())
   assert.equal(headings.indexOf('最近历史'),headings.indexOf('账户状态')+1)
   assert.equal(headings.indexOf('检测结果'),headings.indexOf('最近历史')+1)
@@ -474,10 +528,10 @@ try {
   assert.equal(await page.getByRole('dialog',{name:'检测报告',exact:true}).count(),0)
   await results.getByRole('tab',{name:'糖果',exact:true}).click()
   await results.getByText('糖果答题结果',{exact:true}).waitFor()
-  assert.match(await results.innerText(),/识别答案：21/)
+  assert.equal(await results.locator('.candy-answer>b').innerText(),'21')
   await results.getByLabel('检测轮次',{exact:true}).click()
   await page.getByRole('option',{name:/第2次.*第2轮/}).click()
-  assert.match(await results.innerText(),/识别答案：20/)
+  assert.equal(await results.locator('.candy-answer>b').innerText(),'20')
   await results.getByText('第二轮错误，不被第一轮覆盖',{exact:false}).waitFor()
   await results.getByRole('tab',{name:'鹈鹕',exact:true}).click()
   const preview=results.locator('iframe[title="鹈鹕静态预览"]')
@@ -515,57 +569,6 @@ try {
   assert.equal(await results.locator('iframe').count(),0)
   assert.deepEqual(previewRequests,[])
   await page.setViewportSize({width:1440,height:1050})
-
-  // Match CPR's real opaque srcdoc host and its exact restrictive resource policy.
-  const officialConsole=[]
-  const recordCsp=message=>{
-    if(/Content Security Policy|Refused to (?:frame|load|execute|apply)/i.test(message.text()))officialConsole.push(message.text())
-  }
-  page.on('console',recordCsp)
-  await page.goto('http://plugin.test/official-host.html')
-  const officialHost=page.locator('iframe[name="cpr-official-frame"]')
-  assert.equal(await officialHost.getAttribute('sandbox'),'allow-scripts')
-  assert.equal(await officialHost.getAttribute('referrerpolicy'),'no-referrer')
-  assert.equal(await officialHost.evaluate(frame=>frame.contentDocument===null),true)
-  const official=page.frameLocator('iframe[name="cpr-official-frame"]')
-  await official.getByRole('button',{name:'展开 alice@example.com 检测结果',exact:true}).click()
-  const officialResults=official.getByRole('region',{name:'检测结果详情',exact:true})
-  await officialResults.getByRole('tab',{name:'鹈鹕',exact:true}).click()
-  const hostedPreview=officialResults.locator('iframe[title="鹈鹕静态预览"]')
-  await hostedPreview.waitFor()
-  const hostedFrame=official.frameLocator('iframe[title="鹈鹕静态预览"]')
-  try {
-    await hostedFrame.getByText('预览隔离标记',{exact:true}).waitFor({timeout:8000})
-  } catch(error) {
-    console.log(JSON.stringify({officialHostPreview:'blocked',console:officialConsole,
-      csp:await official.locator('body').evaluate(()=>window.__cspViolations)},null,2))
-    await page.screenshot({path:resolve(shots,'official-host-preview-blocked.png'),fullPage:true})
-    throw error
-  }
-  assert.equal(await hostedPreview.getAttribute('sandbox'),'')
-  assert.equal(await hostedPreview.evaluate(frame=>frame.contentDocument===null),true)
-  const isolation=await hostedFrame.locator('body').evaluate(()=>{
-    let parentDenied=false,topDenied=false
-    try {void window.parent.codexProxyPlugin} catch {parentDenied=true}
-    try {void window.top.document} catch {topDenied=true}
-    return {ownBridge:typeof window.codexProxyPlugin,parentDenied,topDenied,ran:window.__previewExecuted??false}
-  })
-  assert.deepEqual(isolation,{ownBridge:'undefined',parentDenied:true,topDenied:true,ran:false})
-  const motion=await hostedFrame.locator('svg.bird').evaluate(async element=>{
-    const before=getComputedStyle(element).transform
-    await new Promise(resolve=>setTimeout(resolve,120))
-    const style=getComputedStyle(element),box=element.getBoundingClientRect()
-    return {before,after:style.transform,name:style.animationName,width:box.width,height:box.height}
-  })
-  assert.equal(motion.name,'move')
-  assert.notEqual(motion.before,motion.after,'CSS animation must advance under the real host CSP')
-  assert.ok(motion.width>0 && motion.height>0,'static SVG must be visibly rendered')
-  assert.deepEqual(await official.locator('body').evaluate(()=>window.__cspViolations),[])
-  assert.deepEqual(officialConsole,[])
-  assert.deepEqual(previewRequests,[])
-  assert.equal(await official.locator('body').evaluate(()=>window.__calls.filter(call=>call.method==='POST').length),0)
-  await page.screenshot({path:resolve(shots,'official-host-pelican-preview.png'),fullPage:true,animations:'disabled'})
-  page.off('console',recordCsp)
 
   // A deleted account must not leave an invalid manual target impossible to clear.
   await page.goto('http://plugin.test/?missing-target')

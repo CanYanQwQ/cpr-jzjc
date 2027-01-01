@@ -300,6 +300,7 @@ async fn handle_locked(
             let had_settings = config.get("passive").is_some();
             let mut cfg: domain::Config =
                 serde_json::from_value(config).map_err(|_| host::fault("配置字段格式无效"))?;
+            cfg.reject_audio().map_err(host::fault)?;
             cfg.migrate_passive(had_settings);
             cfg.migrate_schedule();
             cfg.normalize_normal_groups();

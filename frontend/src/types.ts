@@ -8,7 +8,7 @@ export const manualDetectionMethods: ManualDetectionMethod[] = ['fingerprint', '
 export const manualMethodOf = (method?: DetectionMethod): ManualDetectionMethod =>
   method === 'candy' || method === 'pelican' ? method : 'fingerprint'
 export const detectionMethodLabels: Record<DetectionMethod, string> = {
-  fingerprint: '指纹检测', candy: '糖果检测', pelican: '鹈鹕检测', audio: '音频检测', top_p: 'top_p 检测'
+  fingerprint: '指纹检测', candy: '糖果检测', pelican: '鹈鹕检测', audio: '音频检测（已移除）', top_p: 'top_p 检测'
 }
 // requestModel is the fingerprint model in existing settings and backups.
 export const detectionModel = (config: DetectionConfig, method: DetectionMethod) =>
@@ -34,6 +34,7 @@ export interface Config {
   cycle?: CycleConfig;
   fingerprintNormalTests?: number; fingerprintRecoveryTests?: number;
   candyNormalTests?: number; candyRecoveryTests?: number;
+  reviewAudioRemoved?: boolean;
   triggerPaused?: boolean;
   passive?: { enabled: boolean; plans: string[]; groups: string[]; rules: PassiveRule[] };
   requestModel: string; keyId: string; temperature: number | null; reasoningEffort: string; maxOutputTokens: number; timeoutSeconds: number;

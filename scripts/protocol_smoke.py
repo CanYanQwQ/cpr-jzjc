@@ -4,7 +4,6 @@ import argparse
 import base64
 import copy
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -15,7 +14,6 @@ import sys
 import time
 import threading
 import unittest
-import wave
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlencode
 
@@ -333,6 +331,7 @@ class Host:
         if method=='host.http.body_close':return {},b''
         if method=='host.model.execute_stream':
             self.executions.append((p,json.loads(body)))
+            assert 'input_audio' not in json.dumps(json.loads(body)), 'removed audio detection sent a request'
             assert p['account_id'] in ['acct-test',*[a['id'] for a in self.additional_accounts]] and p['client_key_id']=='key-test'
             assert p['model']==json.loads(body)['model']
             if self.fail_model:raise SimulatedFault('401 authentication failure secret-do-not-display')
@@ -667,7 +666,10 @@ class Integration(unittest.TestCase):
         for method in ['unknown','audio','top_p','',17]:
             self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='invalid-method',method=method),ok=False)
         self.assertFalse(self.host.executions or self.host.updates)
-        self.assertEqual(self.host.state,before)
+        self.assertEqual({key:{field:value for field,value in record.items() if field!='version'}
+                          for key,record in self.host.state.items()},
+                         {key:{field:value for field,value in record.items() if field!='version'}
+                          for key,record in before.items()})
 
     def test_fingerprint_outer_normal_two_and_degraded_recovery_three_keep_internal_scoring(self):
         self.cycle_config(dict(accountGroups={'acct-test':['group-normal-a','group-normal-b']}),
@@ -820,7 +822,8 @@ class Integration(unittest.TestCase):
         self.cycle_restart(edit=healthy)
         cfg=self.host.request('api/bootstrap')['config']
         cfg['cycle']['enabled']=False
-        self.config(cycle=cfg['cycle'],aliases={},degradedModels=['gpt-5.6-luna'])
+        self.config(cycle=cfg['cycle'],aliases={},degradedModels=['gpt-5.6-luna'],
+                    fingerprintNormalTests=2,fingerprintRecoveryTests=3)
         self.luna_bank()
         identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='legacy-newer-degraded',method='fingerprint'))['submitted'][0]
         report=self.finish_detection(identity)
@@ -828,7 +831,8 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.host.memberships,['group-degraded'])
         self.host.request('api/delete',dict(ids=[identity]))
         offset=self.model_outputs([model_reply()]*3)
-        self.config(requestModel='my-luna',aliases={'my-luna':'gpt-5.6-luna'})
+        self.config(requestModel='my-luna',aliases={'my-luna':'gpt-5.6-luna'},
+                    fingerprintNormalTests=2,fingerprintRecoveryTests=3)
         identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='legacy-recovery-three',method='fingerprint'))['submitted'][0]
         report=self.finish_detection(identity)
         self.assertEqual((report['testCount'],report['verdict']),(3,'no_match'))
@@ -845,7 +849,7 @@ class Integration(unittest.TestCase):
         cfg=self.host.request('api/bootstrap')['config']
         cfg['cycle']['enabled']=False
         self.config(cycle=cfg['cycle'],moveBeforeDetection=True,pendingGroupId='group-normal-a',
-                    autoRestore=True,normalGroupId='group-test')
+                    autoRestore=True,normalGroupId='group-test',fingerprintNormalTests=2,fingerprintRecoveryTests=3)
         self.host.memberships=['group-degraded']
         offset=self.model_outputs([model_reply()]*3)
         identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='closed-cycle-recovered',method='fingerprint'))['submitted'][0]
@@ -1989,189 +1993,6 @@ class Integration(unittest.TestCase):
                     self.assertEqual(report['attempts'][0]['diagnostics']['kind'],'output_limit')
                     self.assertTrue(report['attempts'][0]['diagnostics']['partial'])
 
-    def test_audio_unsupported_requires_confirmation_and_preserves_fingerprint_settings(self):
-        self.config(detectionMethod='audio',confirmationRounds=2,requestModel='my-fingerprint',
-                    challengesPerRound=3,temperature=0.7,autoMoveGroup=True,targetGroupId='group-degraded',
-                    requestRejectedAction='disable')
-        identity=self.submit()
-        self.config(detectionMethod='fingerprint')
-        original=self.host.callback
-        rejection={'error':{'message':'Audio input is not supported by this model.',
-                            'code':'invalid_value','param':'input','type':'invalid_request_error'}}
-        def callback(method,p,body):
-            if method=='host.model.stream_read':
-                if len(self.host.executions)==1:
-                    raise SimulatedFault('Invalid upstream request.',http_status=400,details={
-                        'kind':'invalid_request','provider':{'code':'invalid_value',
-                        'raw_upstream_error':json.dumps(rejection),'request_id':'secret-do-not-display'}})
-                return model_events({'type':'response.failed','response':rejection},wire_kind='web_socket',end=True)
-            return original(method,p,body)
-        self.host.callback=callback
-        self.host.tick()
-        first=self.host.request('api/report?id='+identity)
-        self.assertEqual(first['verdict'],'suspected')
-        self.assertEqual(self.host.move_calls+self.host.disable_calls,0)
-        self.host.tick(2)
-        report=self.host.request('api/report?id='+identity)
-        self.assertEqual(report['verdict'],'degraded')
-        self.assertEqual([r['audio'] for r in report['rounds']],['unsupported','unsupported'])
-        self.assertTrue(all(a['error'] is None for a in report['attempts']))
-        self.assertEqual(self.host.move_calls,1)
-        self.assertEqual(self.host.disable_calls,0)
-        self.assertNotIn('secret-do-not-display',json.dumps(report))
-        self.assertEqual(len(self.host.executions),2)
-        self.assertIsNone(report['bankHash'])
-        self.assertEqual(report['config']['requestModel'],'gpt-6.3-astra')
-        self.assertEqual(self.host.request('api/bootstrap')['config']['requestModel'],'my-fingerprint')
-        for params,body in self.host.executions:
-            self.assertEqual(params['model'],'gpt-6.3-astra')
-            self.assertEqual(params['account_id'],'acct-test')
-            self.assertFalse({'reasoning','temperature','max_output_tokens'} & body.keys())
-            part=body['input'][0]['content'][0]
-            self.assertEqual(part['type'],'input_audio')
-            prefix='data:audio/wav;base64,'
-            self.assertTrue(part['audio_url'].startswith(prefix))
-            wav=base64.b64decode(part['audio_url'][len(prefix):],validate=True)
-            self.assertEqual(wav,(ROOT/'demo.wav').read_bytes())
-            with wave.open(io.BytesIO(wav)) as clip:
-                self.assertEqual(clip.getparams()[:4],(1,1,8000,80))
-
-    def test_audio_retry_uses_demo_wav(self):
-        self.config(detectionMethod='audio',failureRetries=1)
-        identity=self.submit()
-        original=self.host.callback
-        def callback(method,p,body):
-            if method!='host.model.stream_read':return original(method,p,body)
-            if len(self.host.executions)==1:
-                return model_events({'type':'response.output_text.delta','delta':'AUDIO'},end=True)
-            return model_events({'type':'response.completed','response':{'output':[
-                {'content':[{'type':'output_text','text':'AUDIO'}]}]}},end=True)
-        self.host.callback=callback
-        self.host.tick(2)
-        report=self.host.request('api/report?id='+identity)
-        self.assertEqual(report['verdict'],'no_match')
-        self.assertNotIn('audioProbe',report['config'])
-        self.assertNotIn('base64',json.dumps(report))
-        self.assertEqual(len(self.host.executions),2)
-        for _,body in self.host.executions:
-            uri=body['input'][0]['content'][0]['audio_url']
-            self.assertEqual(base64.b64decode(uri.split(',',1)[1]),(ROOT/'demo.wav').read_bytes())
-
-    def test_audio_legacy_config_removes_custom_clip(self):
-        cfg=self.config(detectionMethod='audio')
-        plan=self.plan('old','group-test',detectionMethod='audio',audioProbe={'durationMs':750})
-        data=dict(cfg,audioProbe={'frequencyHz':750},schedules=[plan])
-        preview=self.host.request('api/config/preview',{'config':data})
-        self.assertNotIn('audioProbe',json.dumps(preview))
-        self.assertFalse(self.host.executions)
-
-    def test_audio_short_success_and_unrelated_errors(self):
-        self.config(detectionMethod='audio',failureRetries=1,autoDisable=True,autoMoveGroup=True,
-                    targetGroupId='group-degraded',requestRejectedAction='disable')
-        original=self.host.callback
-        for case,signal in [('short','too_short'),('binary','too_short'),('accepted','accepted'),('timeout',None),
-                            ('partial',None),('partial_none',None),('invalid_terminal',None),('other',None),('invalid',None),('denied',None)]:
-            with self.subTest(case=case):
-                def callback(method,p,body):
-                    if method!='host.model.stream_read':return original(method,p,body)
-                    if case=='binary':
-                        # Large error details must be in the payload, outside the 64 KiB header.
-                        raise SimulatedFault('Upstream request failed',http_status=400,details={'padding':'x'*65536},response={
-                            'status':400,'content_type':b'application/json','headers':[('x-test',b'\xff')],
-                            'body':raw({'error':{'code':'audio_too_short'},'private':'secret-do-not-display'})})
-                    if case=='short':
-                        return model_events({'type':'error','error':{'code':'audio_too_short'}},end=True)
-                    if case=='accepted':
-                        return model_events({'type':'response.completed','response':{'output':[
-                            {'content':[{'type':'output_text','text':'AUDIO'}]}]}},end=True)
-                    if case in ('partial','partial_none'):
-                        return model_events({'type':'response.output_text.delta','delta':'AUDIO' if case=='partial' else 'NONE'},end=True)
-                    if case=='invalid_terminal':
-                        return model_events({'type':'response.completed','response':{'status':'incomplete','output':[
-                            {'content':[{'type':'output_text','text':'NONE'}]}]}},end=True)
-                    if case=='other':
-                        return model_events({'type':'response.completed','response':{'output':[
-                            {'content':[{'type':'output_text','text':'NONE of the above'}]}]}},end=True)
-                    if case=='invalid':
-                        return model_events({'type':'error','error':{'code':'invalid_value',
-                            'message':'Unsupported audio format. File too short.'}},end=True)
-                    if case=='denied':
-                        raise SimulatedFault('Model unavailable',http_status=400,details={'provider':{'code':'model_not_found'}})
-                    raise SimulatedFault('timeout')
-                self.host.callback=callback
-                if not signal:self.config(requestRejectedAction='continue')
-                identity=self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':case})['submitted'][0]
-                self.host.tick(2)
-                report=self.host.request('api/report?id='+identity)
-                self.assertEqual(self.host.disable_calls+self.host.move_calls,0)
-                self.assertNotIn('secret-do-not-display',json.dumps(report))
-                if signal:
-                    self.assertEqual(report['verdict'],'no_match')
-                    self.assertEqual(report['rounds'][0]['audio'],signal)
-                    self.assertIsNone(report['rounds'][0]['score'])
-                    self.assertEqual(len(report['attempts']),1)
-                    self.assertIsNone(report['attempts'][0]['error'])
-                else:
-                    self.assertEqual(report['status'],'failed')
-                    self.assertEqual(report['rounds'],[])
-                    self.assertEqual(len(report['attempts']),2)
-
-    def test_completed_audio_none_confirms_degraded(self):
-        self.config(detectionMethod='audio',failureRetries=2,autoDisable=True,autoMoveGroup=True,
-                    targetGroupId='group-degraded',requestRejectedAction='disable')
-        original=self.host.callback
-        def callback(method,p,body):
-            if method!='host.model.stream_read':return original(method,p,body)
-            return model_events({'type':'response.created','response':{'top_p':0.98}},
-                                {'type':'response.output_text.delta','delta':'NONE'},
-                                {'type':'response.output_text.done','text':'NONE'},
-                                {'type':'response.completed','response':{'status':'completed','output':[
-                                    {'type':'message','content':[{'type':'output_text','text':'NONE'}]}]}},
-                                wire_kind='web_socket',parsed=False,end=True)
-        self.host.callback=callback
-        identity=self.submit()
-        self.host.tick(3)
-        report=self.host.request('api/report?id='+identity)
-        self.assertEqual((report['status'],report['verdict']),('completed','degraded'))
-        self.assertEqual(len(self.host.executions),1)
-        self.assertEqual((self.host.disable_calls,self.host.move_calls),(1,1))
-        self.assertEqual(report['rounds'][0]['audio'],'not_detected')
-        self.assertEqual(report['rounds'][0]['topP'],0.98)
-        self.assertIsNone(report['attempts'][0]['error'])
-        self.assertEqual(report['attempts'][0]['diagnostics']['outputBytes'],4)
-        revision=self.host.request('api/bootstrap')['configRevision']
-        self.host.request('api/banks/downgrade',{'confirm':'2.2.1','revision':revision})
-        legacy=self.host.request('api/report?id='+identity)
-        self.assertNotIn('audioProbe',legacy['config'])
-        self.assertNotIn('not_detected',json.dumps(legacy))
-
-    def test_audio_none_ordered_and_independent_confirmation(self):
-        self.config(detectionMethods=['audio','fingerprint'],confirmationMethod='audio',
-                    requestModel='custom-fingerprint',autoMoveGroup=True,targetGroupId='group-degraded')
-        original=self.host.callback
-        for answer, verdict in [('AUDIO','inconclusive'),(' none ','degraded')]:
-            offset=len(self.host.executions)
-            def callback(method,p,body):
-                if method!='host.model.stream_read' or len(self.host.executions)-offset==2:
-                    return original(method,p,body)
-                self.assertEqual(self.host.move_calls,0)
-                value='NONE' if len(self.host.executions)-offset==1 else answer
-                return model_events({'type':'response.output_text.delta','delta':value},
-                                    {'type':'response.completed','response':{'output':[]}},end=True)
-            self.host.callback=callback
-            identity=self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':verdict})['submitted'][0]
-            self.host.tick(4)
-            report=self.host.request('api/report?id='+identity)
-            self.assertEqual(report['verdict'],verdict)
-            self.assertEqual([r['method'] for r in report['methodResults']],['audio','fingerprint','audio'])
-            params,body=self.host.executions[offset+1]
-            self.assertEqual((params['model'],body['model']),('custom-fingerprint','custom-fingerprint'))
-            self.assertTrue(report['methodResults'][-1]['confirmation'])
-            self.assertEqual(self.host.move_calls,int(verdict=='degraded'))
-            for _,body in self.host.executions[offset::2]:
-                uri=body['input'][0]['content'][0]['audio_url']
-                self.assertEqual(base64.b64decode(uri.split(',',1)[1]),(ROOT/'demo.wav').read_bytes())
-
     def test_fingerprint_only_as_confirmation_uses_submitted_model(self):
         self.config(detectionMethod='top_p',confirmationMethod='fingerprint',
                     requestModel='custom-sol',aliases={'custom-sol':'gpt-6.2-sol'},
@@ -2191,8 +2012,126 @@ class Integration(unittest.TestCase):
         self.assertEqual(report['config']['requestModel'],'custom-sol')
         self.assertTrue(report['rounds'][-1]['confirmation'])
 
+    def test_removed_audio_configuration_is_rejected_without_any_probe(self):
+        saved=self.config()
+        for update in [dict(detectionMethod='audio'),dict(detectionMethods=['fingerprint','audio']),
+                       dict(confirmationMethod='audio')]:
+            changed=copy.deepcopy(saved);changed.update(update)
+            self.host.request('api/config/preview',dict(config=changed),ok=False)
+            self.host.request('api/config',dict(config=changed,
+                revision=self.host.request('api/bootstrap')['configRevision']),ok=False)
+        self.assertFalse(self.host.executions or self.host.updates)
+        self.assertEqual(self.host.request('api/bootstrap')['config'],saved)
+
+    def test_removed_audio_saved_config_migration_pauses_sources_and_preserves_actions(self):
+        self.normal_group_setup()
+        plan=self.plan('audio-migration','group-test')
+        saved=self.config(schedules=[plan],passive=dict(enabled=True),triggerErrorCodes=[503],
+                          autoDisable=True,autoMoveGroup=True,targetGroupId='group-degraded',
+                          moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True,normalGroupId='group-test')
+        groups=copy.deepcopy(self.host.groups)
+        self.host.close()
+        original=copy.deepcopy(self.host.state)
+        for methods in [['audio'],['audio','top_p','fingerprint']]:
+            with self.subTest(methods=methods):
+                state=copy.deepcopy(original)
+                cfg=state[('control','main')]['value']['config']
+                cfg.update(detectionMethod=methods[0],detectionMethods=methods,confirmationMethod='audio')
+                cfg.pop('reviewAudioRemoved',None)
+                self.host=Host(state=state);self.addCleanup(self.host.close)
+                self.host.groups=copy.deepcopy(groups)
+                loaded=self.host.request('api/bootstrap')['config']
+                self.assertTrue(loaded['reviewAudioRemoved'])
+                self.assertNotIn('audio',[loaded['detectionMethod'],*loaded.get('detectionMethods',[])])
+                self.assertIsNone(loaded.get('confirmationMethod'))
+                self.assertEqual(loaded['detectionMethod'],'fingerprint' if len(methods)==1 else 'top_p')
+                self.assertTrue(loaded['triggerPaused'])
+                self.assertFalse(loaded['passive']['enabled'])
+                self.assertTrue(all(not plan['schedule']['enabled'] for plan in loaded.get('schedules',[])))
+                for field in ['autoDisable','autoMoveGroup','targetGroupId','moveBeforeDetection','pendingGroupId',
+                              'autoRestore','normalGroupId']:
+                    self.assertEqual(loaded[field],saved[field],field)
+                self.error_log('removed-audio-automatic')
+                self.host.tick(2)
+                self.assertFalse(self.host.executions or self.host.updates)
+                self.host.close()
+
+    def test_removed_audio_active_jobs_and_pending_actions_cancel_without_replay(self):
+        self.config()
+        identity=self.submit();self.finish_detection(identity)
+        self.host.close()
+        state=copy.deepcopy(self.host.state)
+        template=copy.deepcopy(state[('jobs',identity)])
+        expected={}
+        for status,action in [('queued','none'),('running','none'),('completed','pending'),('completed','moved')]:
+            job_id='legacy-audio-'+status+'-'+action
+            record=copy.deepcopy(template);job=record['value']
+            job.update(id=job_id,status=status,verdict='degraded' if status=='completed' else '',
+                       groupState=action,disableState='disabled' if action=='moved' else 'pending')
+            job['config'].update(detectionMethod='audio',autoMoveGroup=True,targetGroupId='group-degraded',autoDisable=True)
+            job.pop('testCount',None);job.pop('testResults',None)
+            job['rounds']=[dict(number=1,method='audio',audio='not_detected',verdict='degraded',
+                                score=None,finishedAt=12345)] if status=='completed' else []
+            state[('jobs',job_id)]=record
+            expected[job_id]=(status,action)
+        state[('control','main')]['value']['jobIds']=list(expected)
+        state.pop(('jobs',identity),None)
+        self.host=Host(state=state);self.addCleanup(self.host.close)
+        self.host.tick(2)
+        for job_id,(status,action) in expected.items():
+            report=self.host.request('api/report?id='+job_id)
+            if status in ('queued','running'):
+                self.assertEqual((report['status'],report['verdict']),('cancelled','inconclusive'))
+            else:
+                self.assertEqual(report['verdict'],'degraded')
+                self.assertEqual(report['rounds'][0]['audio'],'not_detected')
+            if action=='moved':
+                self.assertEqual((report['groupState'],report['disableState']),('moved','disabled'))
+            else:
+                self.assertNotIn(report['groupState'],['pending','attempting','failed'])
+                self.assertNotIn(report['disableState'],['pending','attempting','failed'])
+        self.assertFalse(self.host.executions or self.host.updates)
+        self.assertEqual(self.host.disable_calls,0)
+
+    def test_removed_audio_migration_keeps_independent_cycle_and_its_clock(self):
+        self.cycle_config(dict(detectionMethod='candy'))
+        clocks=self.host.request('api/cycle')
+        def legacy(state):
+            state[('control','main')]['value']['config'].update(detectionMethod='audio',confirmationMethod='audio')
+        self.cycle_restart(edit=legacy)
+        config=self.host.request('api/bootstrap')['config']
+        self.assertTrue(config['reviewAudioRemoved'])
+        self.assertTrue(config['cycle']['enabled'])
+        self.assertEqual(config['cycle']['detectionMethod'],'candy')
+        self.assertEqual(self.host.request('api/cycle'),clocks)
+        self.host.tick()
+        self.assertFalse(self.host.executions or self.host.updates)
+
+    def test_top_p_unrelated_upstream_errors_preserve_binary_fault_privacy(self):
+        self.config(detectionMethod='top_p',failureRetries=1,requestRejectedAction='continue',
+                    autoDisable=True,autoMoveGroup=True,targetGroupId='group-degraded')
+        original=self.host.callback
+        for case in ['binary','denied']:
+            with self.subTest(case=case):
+                offset=len(self.host.executions)
+                def callback(method,params,body):
+                    if method!='host.model.stream_read':return original(method,params,body)
+                    if case=='binary':
+                        raise SimulatedFault('Upstream request failed',http_status=400,details={'padding':'x'*65536},response={
+                            'status':400,'content_type':b'application/json','headers':[('x-test',b'\xff')],
+                            'body':raw({'error':{'code':'invalid_value'},'private':'secret-do-not-display'})})
+                    raise SimulatedFault('Model unavailable',http_status=400,details={'provider':{'code':'model_not_found'}})
+                self.host.callback=callback
+                identity=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='top-p-fault-'+case))['submitted'][0]
+                report=self.finish_detection(identity)
+                self.assertEqual(report['status'],'failed')
+                self.assertEqual(report['rounds'],[])
+                self.assertEqual(len(self.host.executions)-offset,2)
+                self.assertNotIn('secret-do-not-display',json.dumps(report))
+                self.assertEqual(self.host.disable_calls+self.host.move_calls,0)
+
     def test_top_p_ordered_detection_and_independent_confirmation(self):
-        self.config(detectionMethods=['top_p','audio'],confirmationMethod='top_p',timeoutSeconds=5,
+        self.config(detectionMethods=['top_p','fingerprint'],confirmationMethod='top_p',timeoutSeconds=5,
                     autoMoveGroup=True,targetGroupId='group-degraded')
         original=self.host.callback
         for initial, confirmation, verdict in [(0.98,1.0,'inconclusive'),(1.0,None,'no_match'),
@@ -2204,7 +2143,7 @@ class Integration(unittest.TestCase):
                     request=len(self.host.executions)-offset
                     self.assertEqual(self.host.move_calls,0)
                     if request==2:
-                        return model_events({'type':'error','error':{'code':'audio_too_short'}},end=True)
+                        return original(method,p,body)
                     top_p=initial if request==1 else confirmation
                     return model_events({'type':'response.created','response':{'top_p':1.0}},
                                         {'type':'response.completed','response':{'top_p':top_p}},
@@ -2214,7 +2153,7 @@ class Integration(unittest.TestCase):
                 identity=self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':request_id})['submitted'][0]
                 self.host.tick()
                 report=self.host.request('api/report?id='+identity)
-                order=['top_p','audio']+(['top_p'] if confirmation is not None else [])
+                order=['top_p','fingerprint']+(['top_p'] if confirmation is not None else [])
                 self.assertEqual(report['verdict'],verdict)
                 self.assertEqual([item['method'] for item in report['methodResults']],order)
                 self.assertEqual([item['method'] for item in report['rounds']],order)
@@ -2224,22 +2163,22 @@ class Integration(unittest.TestCase):
                     self.assertEqual(report['rounds'][-1]['topP'],confirmation)
                 self.assertEqual(self.host.move_calls,int(verdict=='degraded'))
                 for index,(params,body) in enumerate(self.host.executions[offset:]):
-                    self.assertEqual(params['model'],'gpt-6.3-astra')
+                    self.assertEqual(params['model'],'gpt-6.1-sol' if index==1 else 'gpt-6.3-astra')
                     self.assertNotIn('top_p',body)
                     if index!=1:
                         self.assertEqual(body['reasoning'],{'effort':'low'})
                         self.assertNotIn('temperature',body)
                         self.assertNotIn('max_output_tokens',body)
                         self.assertEqual(body['input'][0]['content'],[{'type':'input_text','text':'Reply with only OK.'}])
-                    self.assertEqual(body['input'][0]['content'][0]['type'],'input_audio' if index==1 else 'input_text')
+                    self.assertEqual(body['input'][0]['content'][0]['type'],'input_text')
         bootstrap=self.host.request('api/bootstrap')
         self.host.request('api/banks/downgrade',{'confirm':'2.2.1','revision':bootstrap['configRevision']})
         saved=self.host.request('api/bootstrap')['config']
-        self.assertEqual(saved['detectionMethod'],'audio')
+        self.assertEqual(saved['detectionMethod'],'fingerprint')
         self.assertNotIn('detectionMethods',saved)
         self.assertNotIn('confirmationMethod',saved)
         snapshot=self.host.request('api/report?id='+identity)['config']
-        self.assertEqual(snapshot['detectionMethod'],'audio')
+        self.assertEqual(snapshot['detectionMethod'],'fingerprint')
         self.assertNotIn('detectionMethods',snapshot)
         self.assertNotIn('confirmationMethod',snapshot)
 
@@ -2571,7 +2510,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(self.host.executions),3)
 
     def test_legacy_manual_top_p_confirmation_retries_failed_stream(self):
-        self.config(detectionMethod='audio',confirmationMethod='top_p',
+        self.config(detectionMethod='top_p',confirmationMethod='top_p',
                     failureRetries=1,autoMoveGroup=True,targetGroupId='group-degraded')
         self.submit()
         original=self.host.callback
@@ -2579,8 +2518,7 @@ class Integration(unittest.TestCase):
             if method!='host.model.stream_read':return original(method,p,body)
             self.assertEqual(self.host.move_calls,0)
             if len(self.host.executions)==1:
-                return model_events({'type':'response.output_text.delta','delta':'NONE'},
-                                    {'type':'response.completed','response':{'top_p':1}},end=True)
+                return model_events({'type':'response.completed','response':{'top_p':0.98}},end=True)
             if len(self.host.executions)==2:
                 return model_events({'type':'response.created','response':{'top_p':1}},
                                     {'type':'response.failed','response':{'error':{'code':'server_error'}}},end=True)
@@ -2590,7 +2528,7 @@ class Integration(unittest.TestCase):
         job=self.host.request('api/jobs')['jobs'][0]
         report=self.host.request('api/report?id='+job['id'])
         self.assertEqual(report['verdict'],'degraded')
-        self.assertEqual([a['diagnostics']['method'] for a in report['attempts']],['audio','top_p','top_p'])
+        self.assertEqual([a['diagnostics']['method'] for a in report['attempts']],['top_p','top_p','top_p'])
         self.assertTrue(report['rounds'][-1]['confirmation'])
         self.assertEqual(self.host.move_calls,1)
 
@@ -2615,7 +2553,7 @@ class Integration(unittest.TestCase):
             self.assertEqual(self.host.disable_calls,0)
 
     def test_passive_migrates_saved_active_top_p_without_sending(self):
-        self.config(triggerErrorCodes=[503],detectionMethod='audio')
+        self.config(triggerErrorCodes=[503],detectionMethod='top_p')
         identity=self.submit()
         self.host.close()
         state=self.host.state
@@ -2662,15 +2600,14 @@ class Integration(unittest.TestCase):
 
     def test_passive_uses_active_verdict_and_independent_queue(self):
         self.config(triggerErrorCodes=[503],moveBeforeDetection=False,pendingGroupId='group-degraded',
-                    passive=dict(enabled=True),detectionMethod='audio',confirmationRounds=1)
+                    passive=dict(enabled=True),detectionMethod='top_p',confirmationRounds=1)
         self.error_log('simultaneous',upstreamStatusCode=503)
         self.passive_sample('same-window')
         original=self.host.callback
         def callback(method,params,body):
             if method=='host.model.stream_read':
                 self.assertFalse(self.host.updates)
-                return model_events({'type':'response.output_text.delta','delta':'AUDIO'},
-                                    {'type':'response.completed','response':{'output':[]}},end=True)
+                return model_events({'type':'response.completed','response':{'top_p':1}},end=True)
             return original(method,params,body)
         self.host.callback=callback
         self.host.tick(2)
@@ -2702,10 +2639,10 @@ class Integration(unittest.TestCase):
         legacy=dict(enabled=True,mode='combined',degradedThreshold=3,restrictOnDegraded=True)
         self.assertEqual(self.host.request('api/config/preview',{'config':{'passive':legacy}})['config']['passive'],default)
         self.host.request('api/config',{'config':{'detectionMethods':['top_p','top_p']},'revision':b['configRevision']},ok=False)
-        old={'detectionMethods':['top_p','audio'],'confirmationMethod':'top_p','autoDisable':True,
+        old={'detectionMethods':['top_p','fingerprint'],'confirmationMethod':'top_p','autoDisable':True,
              'schedules':[self.plan('old','group-test',detectionMethod='top_p')]}
         cfg=self.host.request('api/config/preview',{'config':old})['config']
-        self.assertEqual(cfg['detectionMethod'],'audio')
+        self.assertEqual(cfg['detectionMethod'],'fingerprint')
         self.assertTrue(cfg['triggerPaused'])
         self.assertEqual(cfg['triggerErrorCodes'],['server_is_overloaded'])
         self.assertNotIn('confirmationMethod',cfg)
@@ -3761,7 +3698,7 @@ class Integration(unittest.TestCase):
     def test_plan_restores_multiple_normal_groups(self):
         self.normal_group_setup()
         plan=self.plan('recovery','group-degraded')
-        self.config(schedules=[plan],moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True,detectionMethod='audio',normalGroupIds=['group-test','group-extra']);self.host.memberships=['group-degraded']
+        self.config(schedules=[plan],moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True,detectionMethod='top_p',normalGroupIds=['group-test','group-extra']);self.host.memberships=['group-degraded']
         self.assertEqual(self.run_plan('recovery')['submitted'],1)
         self.host.tick(2)
         self.assertEqual(self.memberships(),['group-extra','group-test'])
@@ -3834,7 +3771,7 @@ class Integration(unittest.TestCase):
         low=self.plan('low','group-test')
         high=self.plan('high','group-test',1)
         low['schedule']['intervalMinutes']=60
-        self.config(schedules=[low,high],detectionMethod='audio',failureRetries=1,maxConcurrency=1)
+        self.config(schedules=[low,high],detectionMethod='top_p',failureRetries=1,maxConcurrency=1)
         self.host.close()
         state=self.host.state
         control=state['control','main']['value']
@@ -3850,6 +3787,10 @@ class Integration(unittest.TestCase):
         self.assertEqual(status['jobs'][0]['detectionMethod'],'fingerprint')
         self.assertNotIn('input_audio',json.dumps(self.host.executions[0][1]))
         due=status['scheduleStates']['high']['nextDue']
+        for method in ['fingerprint','candy']:
+            high['schedule']['detectionMethod']=method
+            self.config(schedules=[low,high])
+            self.assertEqual(self.host.request('api/progress')['scheduleStates']['high']['nextDue'],due)
         low['schedule']['intervalMinutes']=120
         high['name']='renamed'
         self.config(schedules=[low,high])
@@ -3898,7 +3839,7 @@ class Integration(unittest.TestCase):
 
     def test_multi_plan_restore_requires_positive_result_and_opt_in(self):
         plan=self.plan('check','group-test')
-        self.config(schedules=[plan],detectionMethod='audio',normalGroupId='group-degraded',failureRetries=0)
+        self.config(schedules=[plan],detectionMethod='top_p',normalGroupId='group-degraded',failureRetries=0)
         self.run_plan('check')
         self.host.tick()
         self.assertEqual(self.host.request('api/jobs')['jobs'][0]['verdict'],'no_match')
@@ -3936,15 +3877,9 @@ class Integration(unittest.TestCase):
     def test_multi_plan_restore_guards_and_validation(self):
         p=self.plan('recover','group-test')
         self.normal_group_setup()
-        self.config(schedules=[p],moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True,detectionMethod='audio',normalGroupId='group-degraded')
+        self.config(schedules=[p],moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True,detectionMethod='top_p',normalGroupId='group-degraded')
         self.run_plan('recover')
         self.host.memberships=[]
-        original=self.host.callback
-        def callback(method,params,body):
-            if method=='host.model.stream_read':
-                return model_events({'type':'error','error':{'code':'audio_too_short'}},end=True)
-            return original(method,params,body)
-        self.host.callback=callback
         self.host.tick(2)
         j=self.host.request('api/jobs')['jobs'][0]
         self.assertEqual(j['status'],'failed')
@@ -4390,7 +4325,7 @@ class Integration(unittest.TestCase):
         self.assertEqual((len(self.host.executions),self.host.move_calls),(3,1))
 
     def test_legacy_plan_review_and_global_actions(self):
-        plan=self.plan('old','group-test',autoMoveGroup=True,targetGroupId='group-degraded',detectionMethod='audio')
+        plan=self.plan('old','group-test',autoMoveGroup=True,targetGroupId='group-degraded',detectionMethod='fingerprint')
         plan['autoRestore']=True
         config=self.config(detectionMethod='top_p',autoMoveGroup=False,normalGroupId='group-test')
         old=dict(config,schedules=[plan])
@@ -4842,7 +4777,7 @@ class Integration(unittest.TestCase):
         report=self.host.request('api/report?id='+identity)
         self.assertEqual(report['status'],'failed');self.assertIn('任务记录超过',report['message'])
         self.assertEqual(report['attempts'][-1]['diagnostics']['kind'],'persistence_limit')
-        self.assertEqual(self.host.disable_calls,0);self.assertEqual(len(self.host.executions),1)
+        self.assertEqual(self.host.disable_calls,0);self.assertEqual(len(self.host.executions),0)
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser();parser.add_argument('--binary',type=Path,default=BINARY);args,remaining=parser.parse_known_args();BINARY=args.binary

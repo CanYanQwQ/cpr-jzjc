@@ -61,6 +61,12 @@ impl Manager {
             return Ok(());
         }
         for job in std::mem::take(&mut self.control.inserting) {
+            let job = if job.config.uses_audio() {
+                Job::from_stored(serde_json::to_value(job).unwrap(), now())
+                    .map_err(|_| fault("旧音频任务记录损坏"))?
+            } else {
+                job
+            };
             let id = job.id.clone();
             // A lost acknowledgement may have committed this key already.
             let (job, version) = match host::state_get(host, "jobs", &id).await? {

@@ -62,6 +62,7 @@ impl Schedule {
     /// Saving a migrated or reordered selection should not postpone the next run.
     pub fn normalized(&self) -> Self {
         let mut schedule = self.clone();
+        schedule.detection_method = None;
         let f = &mut schedule.filter;
         for (values, legacy) in [(&mut f.plans, &mut f.plan), (&mut f.groups, &mut f.group)] {
             *values = selections(values, legacy).to_vec();
@@ -116,7 +117,7 @@ pub enum DetectionMethod {
     Candy,
     /// Manual HTML generation for visual inspection only.
     Pelican,
-    /// Check audio support on the fixed Astra model.
+    /// Read historical reports only; audio detection has been removed.
     Audio,
     /// Read the upstream sampling value from a dedicated Astra text request.
     TopP,
@@ -130,7 +131,7 @@ impl DetectionMethod {
             Self::Fingerprint => "指纹检测",
             Self::Candy => "糖果测试",
             Self::Pelican => "鹈鹕测试",
-            Self::Audio => "音频检测",
+            Self::Audio => "音频检测（已移除）",
             Self::TopP => "top_p 检测",
         }
     }
@@ -169,6 +170,8 @@ pub struct Config {
     pub schedules: Vec<Plan>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub review_schedule_actions: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_audio_removed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trigger_paused: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -462,6 +465,42 @@ impl DetectionConfig {
             || self.confirmation_method == Some(DetectionMethod::TopP)
     }
 
+    pub fn uses_audio(&self) -> bool {
+        self.detection_method == DetectionMethod::Audio
+            || self.methods().contains(&DetectionMethod::Audio)
+            || self.confirmation_method == Some(DetectionMethod::Audio)
+    }
+
+    fn retire_audio(&mut self) -> bool {
+        if !self.uses_audio() {
+            return false;
+        }
+        let mut methods = self
+            .methods()
+            .iter()
+            .copied()
+            .filter(|method| *method != DetectionMethod::Audio)
+            .collect::<Vec<_>>();
+        if self.confirmation_method == Some(DetectionMethod::Audio) {
+            self.confirmation_method = None;
+        }
+        if methods.is_empty()
+            && let Some(method) = self.confirmation_method.take()
+        {
+            methods.push(method);
+        }
+        if methods.is_empty() {
+            self.degrade_rule = DegradeRule::DegradedModel;
+            self.degraded_models = Self::default().degraded_models;
+        }
+        self.detection_method = methods.first().copied().unwrap_or_default();
+        if methods.len() < 2 {
+            methods.clear();
+        }
+        self.detection_methods = methods;
+        true
+    }
+
     fn retire_legacy_top_p(&mut self) -> bool {
         if self.detection_method != DetectionMethod::TopP && !self.uses_top_p() {
             return false;
@@ -543,6 +582,7 @@ impl Default for Config {
             cycle: None,
             schedules: vec![],
             review_schedule_actions: false,
+            review_audio_removed: false,
             trigger_paused: false,
             passive: Some(Default::default()),
             trigger_error_codes: vec![TriggerCode::Upstream("server_is_overloaded".into())],
@@ -609,6 +649,65 @@ impl Config {
         settings
     }
 
+    /// Only loading the existing instance may retire audio automatically.
+    /// Explicit configuration writes reject it before any legacy migration.
+    pub fn migrate_audio(&mut self) -> bool {
+        let global = self.detection.retire_audio();
+        let mut changed = global;
+        if global {
+            self.trigger_paused = true;
+            if let Some(passive) = &mut self.passive {
+                passive.enabled = false;
+            }
+            self.schedule.enabled = false;
+            for plan in &mut self.schedules {
+                plan.schedule.enabled = false;
+            }
+        }
+        if self.schedule.detection_method == Some(DetectionMethod::Audio) {
+            self.schedule.detection_method = None;
+            self.schedule.enabled = false;
+            changed = true;
+        }
+        for plan in &mut self.schedules {
+            if plan
+                .legacy_detection
+                .as_mut()
+                .is_some_and(DetectionConfig::retire_audio)
+            {
+                plan.schedule.enabled = false;
+                changed = true;
+            }
+            if plan.schedule.detection_method == Some(DetectionMethod::Audio) {
+                plan.schedule.detection_method = None;
+                plan.schedule.enabled = false;
+                changed = true;
+            }
+        }
+        self.review_audio_removed |= changed;
+        changed
+    }
+
+    pub fn reject_audio(&self) -> Result<(), String> {
+        if self.detection.uses_audio()
+            || self.schedule.detection_method == Some(DetectionMethod::Audio)
+            || self
+                .cycle
+                .as_ref()
+                .is_some_and(|cycle| cycle.detection_method == DetectionMethod::Audio)
+            || self.schedules.iter().any(|plan| {
+                plan.schedule.detection_method == Some(DetectionMethod::Audio)
+                    || plan
+                        .legacy_detection
+                        .as_ref()
+                        .is_some_and(DetectionConfig::uses_audio)
+            })
+        {
+            return Err("音频检测功能已移除，请重新选择检测方法".into());
+        }
+        Ok(())
+    }
+
     pub fn migrate_passive(&mut self, had_settings: bool) {
         // Only pre-3.0 configurations need the original one-time migration.
         if had_settings {
@@ -666,6 +765,7 @@ impl Config {
         }
     }
     pub fn validate(&self, model_ids: &[String]) -> Result<(), String> {
+        self.reject_audio()?;
         if self
             .detection_methods
             .iter()
@@ -1497,6 +1597,28 @@ impl Job {
             .get_mut("config")
             .is_some_and(Config::strip_legacy_mode);
         let mut job: Self = serde_json::from_value(value)?;
+        if job.config.uses_audio() {
+            let active = job.active() || job.cycle_unsettled();
+            let mut cancelled_action = false;
+            if active {
+                job.finish(
+                    "cancelled",
+                    "inconclusive",
+                    "音频检测功能已移除，旧任务已取消；请选择其他方法重新检测",
+                    now,
+                );
+            }
+            for state in [&mut job.disable_state, &mut job.group_state] {
+                if matches!(state.as_str(), "pending" | "attempting" | "failed") {
+                    *state = "cancelled".into();
+                    cancelled_action = true;
+                }
+            }
+            if cancelled_action && !active {
+                job.message
+                    .push_str("；音频检测功能已移除，旧任务待处理操作已取消");
+            }
+        }
         // Preserve the submitted log job's snapshot. Instance migration must
         // never copy this opt-in to a new job.
         if job.source == "error_code" && !job.config.trigger_pending_group_id.is_empty() {
@@ -1534,6 +1656,9 @@ impl Job {
     }
 
     pub fn can_disable(&self) -> bool {
+        if self.config.uses_audio() {
+            return false;
+        }
         if self.source == "manual"
             && matches!(
                 self.config.detection_method,
@@ -1849,17 +1974,95 @@ mod tests {
         assert!(cfg.validate(&models).is_ok());
     }
     #[test]
-    fn audio_detection_does_not_require_fingerprint_models() {
+    fn audio_configuration_is_rejected_but_instance_migration_preserves_controls() {
         let cfg = Config {
             detection: DetectionConfig {
                 detection_method: DetectionMethod::Audio,
                 degraded_models: vec![],
                 degrade_rule: DegradeRule::TargetMismatch,
+                auto_disable: true,
+                auto_move_group: true,
+                target_group_id: "degraded".into(),
+                ..DetectionConfig::default()
+            },
+            schedule: Schedule {
+                enabled: true,
+                ..Schedule::default()
+            },
+            cycle: Some(CycleConfig::default()),
+            ..Config::default()
+        };
+        assert!(cfg.validate(&[]).unwrap_err().contains("功能已移除"));
+        let mut migrated = cfg.clone();
+        assert!(migrated.migrate_audio());
+        assert_eq!(migrated.detection_method, DetectionMethod::Fingerprint);
+        assert!(migrated.review_audio_removed);
+        assert!(migrated.trigger_paused);
+        assert!(!migrated.passive.as_ref().unwrap().enabled);
+        assert!(!migrated.schedule.enabled);
+        assert_eq!(
+            serde_json::to_value(&migrated.cycle).unwrap(),
+            serde_json::to_value(&cfg.cycle).unwrap()
+        );
+        assert!(migrated.auto_disable && migrated.auto_move_group);
+        assert_eq!(migrated.target_group_id, "degraded");
+        assert!(!migrated.migrate_audio());
+        let untouched = serde_json::to_value(Config::default()).unwrap();
+        let mut normal = Config::default();
+        assert!(!normal.migrate_audio());
+        assert_eq!(serde_json::to_value(normal).unwrap(), untouched);
+    }
+
+    #[test]
+    fn audio_migration_preserves_other_methods_in_order() {
+        let mut cfg = Config {
+            detection: DetectionConfig {
+                detection_methods: vec![
+                    DetectionMethod::TopP,
+                    DetectionMethod::Audio,
+                    DetectionMethod::Fingerprint,
+                ],
+                confirmation_method: Some(DetectionMethod::Audio),
                 ..DetectionConfig::default()
             },
             ..Config::default()
         };
-        assert!(cfg.validate(&[]).is_ok());
+        assert!(cfg.migrate_audio());
+        assert_eq!(
+            cfg.methods(),
+            &[DetectionMethod::TopP, DetectionMethod::Fingerprint]
+        );
+        assert!(cfg.confirmation_method.is_none());
+        assert_eq!(cfg.detection_method, DetectionMethod::TopP);
+    }
+
+    #[test]
+    fn old_audio_reports_remain_readable_without_new_actions() {
+        let mut completed = job();
+        completed.config.detection_method = DetectionMethod::Audio;
+        completed.config.passive = None;
+        completed.finish("completed", "degraded", "old audio verdict", 1);
+        completed.disable_state = "disabled".into();
+        completed.group_state = "moved".into();
+        let history = serde_json::to_value(&completed).unwrap();
+        let read = Job::from_stored(history.clone(), 2).unwrap();
+        assert_eq!(serde_json::to_value(read).unwrap(), history);
+        completed.disable_state = "pending".into();
+        completed.group_state = "failed".into();
+        let read = Job::from_stored(serde_json::to_value(completed).unwrap(), 2).unwrap();
+        assert_eq!(read.status, "completed");
+        assert_eq!(read.verdict, "degraded");
+        assert_eq!(read.disable_state, "cancelled");
+        assert_eq!(read.group_state, "cancelled");
+        assert!(read.message.contains("功能已移除"));
+        let mut active = job();
+        active.config.confirmation_method = Some(DetectionMethod::Audio);
+        active.disable_state = "attempting".into();
+        let read = Job::from_stored(serde_json::to_value(active).unwrap(), 2).unwrap();
+        assert_eq!(read.status, "cancelled");
+        assert_eq!(read.verdict, "inconclusive");
+        assert_eq!(read.disable_state, "cancelled");
+        assert!(read.message.contains("功能已移除"));
     }
     #[test]
     fn configs_saved_before_trigger_cooldown_get_default() {
@@ -1941,6 +2144,25 @@ mod tests {
         let mut reordered = schedule.clone();
         reordered.filter.groups.reverse();
         assert_eq!(schedule.normalized(), reordered.normalized());
+    }
+
+    #[test]
+    fn changing_detection_method_preserves_schedule_clock_comparison() {
+        let original = Schedule::default();
+        for method in [DetectionMethod::Fingerprint, DetectionMethod::Candy] {
+            let schedule = Schedule {
+                detection_method: Some(method),
+                ..original.clone()
+            };
+            assert_eq!(schedule.normalized(), original.normalized());
+            assert_eq!(schedule.detection_method, Some(method));
+            let changed_time = Schedule {
+                interval_minutes: original.interval_minutes + 1,
+                ..schedule
+            };
+            assert_ne!(changed_time.normalized(), original.normalized());
+        }
+        assert!(original.detection_method.is_none());
     }
 
     #[test]

@@ -769,6 +769,10 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
       <ZButton size="small" @click="loadAccounts()">重试读取账户</ZButton>
     </div>
     <p v-if="progressError" class="notice tone-warning" role="status">任务进度刷新失败，将自动重试。{{ progressError }}</p>
+    <div v-if="config?.reviewAudioRemoved && tab!=='settings'" class="notice review-actions tone-info" role="status">
+      <Info :size="15" /><span>音频检测功能已移除，受影响的被动检测、日志触发和传统定时计划已暂停。逐账号自动循环不受影响，旧音频检测历史仍可查看。</span>
+      <ZButton size="small" @click="settingsSection='rules';tab='settings'">核对检测设置</ZButton>
+    </div>
     <p v-if="(cycleEnabled || unsettledCycleJobIds.size) && (cycleError || cycleStatus?.error)" class="notice tone-warning" role="status">
       {{ cycleError || cycleStatus?.error }}
       <template v-if="cycleError">同步恢复前暂停页面手动指纹提交，独立诊断和服务端调度不受页面影响。</template>
