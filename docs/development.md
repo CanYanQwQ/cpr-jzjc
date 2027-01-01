@@ -212,7 +212,7 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 | POST | `api/submit` | `{accountIds, requestId}` 幂等提交 |
 | GET | `api/jobs` / `api/report?id=...` | 任务列表及报告 |
 | GET | `api/progress?since=...&delta=1` | 无变化返回 `jobs=null`。响应带 `delta=true` 时按 ID 更新对应行。重启、增删或顺序变化时返回全量列表 |
-| POST | `api/cancel` | 可选 `{id, source}`；`source` 为 `manual`、`schedule` 或 `error_code`，均省略时取消全部队列 |
+| POST | `api/cancel` | 可选 `{id, source}`；`source` 为 `manual`、`schedule`、`passive`、`error_code` 或 `cycle`，均省略时取消全部队列 |
 | POST | `api/delete` | `{id}` 或 `{ids}` 删除历史；批量返回 `deleted`、`skipped` |
 | POST | `api/retry-disable` / `api/retry-group` | `{id}` 重试关闭调度或移组 |
 | POST | `api/move-normal` / `api/move-degraded` | 单个账户传 `{accountId}`，返回 `{moved}`。批量传 `{accountIds, targetGroupIds}`（单个目标也可用 `targetGroupId`），每批 1–1000 个不同 ID，目标须与当前配置一致，返回 `{movedIds}` 供页面刷新后核对。正常分组选 1 个时保存在 `normalGroupId`，选 2 个及以上时保存在 `normalGroupIds` |
