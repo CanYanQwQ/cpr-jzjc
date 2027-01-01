@@ -222,10 +222,15 @@ try {
   }
   // Match CPR's real opaque srcdoc host and its exact restrictive resource policy.
   const officialConsole=[]
+  const officialNavigations=[]
   const recordCsp=message=>{
     if(/Content Security Policy|Refused to (?:frame|load|execute|apply)/i.test(message.text()))officialConsole.push(message.text())
   }
+  const recordNavigation=frame=>{
+    if(frame.parentFrame()?.name()==='cpr-official-frame')officialNavigations.push({url:frame.url(),at:Date.now()})
+  }
   page.on('console',recordCsp)
+  page.on('framenavigated',recordNavigation)
   await page.goto('http://plugin.test/official-host.html')
   const officialHost=page.locator('iframe[name="cpr-official-frame"]')
   assert.equal(await officialHost.getAttribute('sandbox'),'allow-scripts')
@@ -256,15 +261,25 @@ try {
     return {ownBridge:typeof window.codexProxyPlugin,parentDenied,topDenied,ran:window.__previewExecuted??false}
   })
   assert.deepEqual(isolation,{ownBridge:'undefined',parentDenied:true,topDenied:true,ran:false})
-  const motion=await hostedFrame.locator('svg.bird').evaluate(async element=>{
-    const before=getComputedStyle(element).transform
-    await new Promise(resolve=>setTimeout(resolve,120))
+  const previewDocument=await (await hostedPreview.elementHandle()).contentFrame()
+  await previewDocument.waitForLoadState('load')
+  await page.waitForTimeout(120)
+  const measureMotion=()=>hostedFrame.locator('svg.bird').evaluate(element=>{
     const style=getComputedStyle(element),box=element.getBoundingClientRect()
-    return {before,after:style.transform,name:style.animationName,width:box.width,height:box.height}
+    const animation=element.getAnimations()[0]
+    return {timeOrigin:performance.timeOrigin,currentTime:animation?.currentTime??null,
+      transform:style.transform,name:style.animationName,width:box.width,height:box.height}
   })
-  assert.equal(motion.name,'move')
-  assert.notEqual(motion.before,motion.after,'CSS animation must advance under the real host CSP')
-  assert.ok(motion.width>0 && motion.height>0,'static SVG must be visibly rendered')
+  const motionBefore=await measureMotion()
+  await page.waitForTimeout(120)
+  const motionAfter=await measureMotion()
+  console.log(JSON.stringify({officialPreviewMotion:{before:motionBefore,after:motionAfter,navigations:officialNavigations}}))
+  assert.equal(motionAfter.name,'move')
+  assert.equal(motionBefore.timeOrigin,motionAfter.timeOrigin,'preview document must not reload during animation')
+  assert.ok(typeof motionBefore.currentTime==='number' && typeof motionAfter.currentTime==='number'
+    && motionAfter.currentTime>motionBefore.currentTime,'CSS animation time must advance under the real host CSP')
+  assert.notEqual(motionBefore.transform,motionAfter.transform,'CSS animation must visibly move')
+  assert.ok(motionAfter.width>0 && motionAfter.height>0,'static SVG must be visibly rendered')
   assert.deepEqual(await official.locator('body').evaluate(()=>window.__cspViolations),[])
   assert.deepEqual(officialConsole,[])
   assert.deepEqual(previewRequests,[])
@@ -273,6 +288,7 @@ try {
   console.log(JSON.stringify({ui:'official host preview passed',opaqueHost:true,opaquePreview:true,
     bridgeInjectedIntoPreview:false,cssAnimationAdvanced:true,externalRequests:previewRequests,cspViolations:officialConsole}))
   page.off('console',recordCsp)
+  page.off('framenavigated',recordNavigation)
 
   await page.goto('http://plugin.test/')
   await page.getByText('alice@example.com',{exact:true}).first().waitFor()

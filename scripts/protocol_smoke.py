@@ -2561,6 +2561,7 @@ class Integration(unittest.TestCase):
         old.pop('passive',None)
         old.update(detectionMethod='top_p',audioProbe={'durationMs':500})
         state['jobs',identity]['value']['config'].update(detectionMethod='top_p')
+        state['jobs',identity]['value'].pop('activeTopP',None)  # pre-3.0 records had no opt-in marker
         self.host=Host(state=state)
         self.addCleanup(self.host.close)
         self.error_log('legacy',upstreamStatusCode=503)

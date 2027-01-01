@@ -119,6 +119,7 @@ jobs:
                               str(Path(directory) / 'bin/modeltrace-health'), '-v'], check=True)
           PY
       - name: Verify upgrade from v1.0.3
+        if: always() && !cancelled() && steps.package.outcome == 'success'
         run: |
           python3 - <<'PY'
           import hashlib, os, subprocess, sys, urllib.request

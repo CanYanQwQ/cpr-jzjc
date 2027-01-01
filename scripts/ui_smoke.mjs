@@ -676,7 +676,7 @@ try {
   await fingerSection.click()
   await commonSection.click()
   await page.getByText('降智判定规则',{exact:true}).waitFor()
-  assert.match(await page.locator('.rule-field').innerText(),/gpt-5\.6-luna/)
+  assert.match(await page.locator('.rule-field').filter({hasText:'降智判定规则'}).innerText(),/gpt-5\.6-luna/)
   assert.equal(await page.getByRole('radiogroup',{name:'降智判定规则',exact:true}).count(),0)
   await page.getByText('低置信度额外复测次数',{exact:true}).waitFor()
   await page.getByText('每轮挑战数',{exact:true}).waitFor()
