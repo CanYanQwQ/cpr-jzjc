@@ -51,13 +51,15 @@ Rust 与前端依赖分别由 `backend/Cargo.lock` 和 `frontend/pnpm-lock.yaml`
 
 双架构实现的本地构建、架构防错与发布流程验证见 [ARM64 验证记录](verification-arm64.md)。
 
-每个任务调用同一个 `scripts/package.sh`，检查 Rust、前端、评分及构建脚本，验证最终包的 ELF 架构、资源摘要和进程内启动评分，再执行最终包二进制的完整 RPC 回归。正式发布标签同样执行这些检查，不跳过测试。缓存键包含目标架构和依赖输入，两个任务使用各自工作区，不共享运行时和许可证输出。
+每个任务调用同一个 `scripts/package.sh`，检查 Rust、前端、评分及构建脚本，验证最终包的 ELF 架构、资源摘要和进程内启动评分，再执行最终包二进制的完整 RPC 回归。通过正式发布标签触发的构建同样执行这些检查。缓存键包含目标架构和依赖输入，两个任务使用各自工作区，不共享运行时和许可证输出。
 
 x86_64 任务还从本次包内二进制生成模拟页面数据，在 GitHub 容器内安装既有版本的 Playwright 和 Chromium，执行原有界面及自动循环回归，上传桌面、移动截图。开发者本机无需启动浏览器测试或编译。
 
 日常功能修改无需增加 ARM64 专用操作。维护者一次性在仓库规则中将 `Build x86_64-unknown-linux-gnu` 和 `Build aarch64-unknown-linux-gnu` 设为必需检查。
 
 发布时同步 `plugin.json`、`backend/Cargo.toml` 和 `frontend/package.json` 中的同一个版本，推送 `v<版本>` 标签。工作流检查版本一致性，等待两个构建任务通过，核对两份安装包及摘要后上传 GitHub Release。安装包名称和 manifest 的 `package.target` 区分架构，插件版本不加架构后缀。
+
+也可直接发布同一次完整通过的 GitHub Actions 运行产物：两个架构的最终包、RPC 和升级检查，以及 x86_64 浏览器回归必须全部通过。之后若仅补录 Markdown 和模拟截图，可用 `[skip ci]` 提交这些文件并打标签，直接将该运行的原始两份安装包及 `.sha256` 上传 Release，不重新构建或打包；在 `docs/verification.md` 记录实际构建提交、运行链接和包摘要。代码、依赖、清单或其他构建输入发生变化时，必须重新完成上述验证。
 
 升级 CPR SDK 时，打包工具自动跟随 SDK 提交；验证脚本从源码 manifest 读取预期兼容范围。升级 lm-detector 时，用上游 `sdk/rust/src` 中的 `analysis`、`challenge`、`codec`、`error`、`features`、`numeric`、`ranker`、`rerank/` 覆盖 `backend/src/lmfpd/`（把 `crate::` 改为 `super::`），同步 `data.rs` 的解码部分，并用 `https://lm.ikale.io/data/` 的 `bundle.json` 与解压后的 `shared_detector.bin` 替换 `vendor/lmfpd/data/`，更新 `SOURCE.json`。从检测器对应的数据提交同步 `sdk/conformance/analyze.json` 至 `vendor/lmfpd/data/conformance.json`，用 Rust 测试对照全部评分字段。
 
