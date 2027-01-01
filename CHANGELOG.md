@@ -1,6 +1,6 @@
 # 更新日志
 
-本日志整理已公开发行的版本，按版本号倒序排列，日期采用 GitHub Release 的 UTC 发布日期。安装包与完整发行说明见 [Releases](https://github.com/Victor-Tau/cpr-jzjc/releases)，当前用法见 [使用指南](docs/usage.md)。
+本分支基于上游 v3.8.0，以 v1.0.1 发布 CPR 3.71.0 适配。当前安装包见[本仓库 Releases](https://github.com/CanYanQwQ/cpr-jzjc/releases)，下方保留[上游版本记录](https://github.com/Victor-Tau/cpr-jzjc/releases)。当前用法见[使用指南](docs/usage.md)。
 
 ## 宿主兼容性
 
@@ -8,6 +8,7 @@
 
 | 插件版本 | CPR 宿主范围 |
 | --- | --- |
+| 1.0.1（本分支） | 仅 3.71.0 正式版（RPC v9，middleware v7） |
 | 3.8.0 | 3.70.0-rc.4、3.70.0、3.70.1-rc.N（RPC v9，middleware v7） |
 | 3.7.2 | >=3.70.0-rc.4、<=3.70.0（RPC v9，middleware v7） |
 | 3.7.1 | 清单声明 >=3.70.0-rc.3、<=3.70.0，实际使用 RPC v7，仅适用 RC3 |
@@ -72,6 +73,15 @@
 | 1.3.0–1.5.0 | >=3.29.1、<3.30.0 |
 
 升级时通过宿主更新现有插件实例，可保留兼容 schema 下的配置、计划、历史与指纹库。版本中特有的数据保留变化在对应条目注明。
+
+## [1.0.1](https://github.com/CanYanQwQ/cpr-jzjc/releases/tag/v1.0.1)
+
+- 按 CPR 3.71.0 的官方清单、宿主合同和打包文档适配，SDK 与官方 CLI 固定到该正式版提交 `8f13e01dc723aa819475e921c8bc2655e00089af`。
+- 宿主范围为 `=3.71.0`，保留 RPC v9、现有五项能力及私有状态格式；检测逻辑沿用上游 v3.8.0。
+- 兼容性测试接受 3.71.0 及构建元数据，拒绝旧版、预发布版和未核对的后续版本。
+- GitHub Actions 对 Linux x86_64、ARM64 执行测试、官方 CLI 打包和安装包回归；正式 tag 发布也执行完整检查。
+
+[详细说明](docs/releases/v1.0.1.md)
 
 ## [3.8.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.8.0)
 

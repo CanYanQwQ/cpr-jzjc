@@ -1,15 +1,15 @@
 > [!IMPORTANT]
 > **提示：**
 > 
-> **[v3.8.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.8.0)** 支持 CPR 3.70.0 RC4、正式版和 3.70.1 RC（RPC v9）。升级宿主后，请上传新版插件包并更新现有实例。
+> **[v1.0.1](https://github.com/CanYanQwQ/cpr-jzjc/releases/tag/v1.0.1)** 适配 CPR **3.71.0 正式版**（RPC v9）。本分支基于上游 v3.8.0，按本分支版本号发布。请使用本仓库的安装包；其他宿主版本使用对应的上游版本。
 > 
 > **26/12/15：** 降智号目前均路由到 **`gpt-5.6-luna`** 模型，代号为 `gpt-x-xx-degrade2-luna-1p-codexswic-ev3`。降智账号指纹检测结果一定为 **`5.6luna`**，模型信号非常强烈。
 
 # CPR 账号降智检测
 
-[![Release](https://img.shields.io/github/v/release/Victor-Tau/cpr-jzjc)](https://github.com/Victor-Tau/cpr-jzjc/releases/latest)
+[![Release](https://img.shields.io/github/v/release/CanYanQwQ/cpr-jzjc)](https://github.com/CanYanQwQ/cpr-jzjc/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CPR 3.70.0 RC4 至 3.70.1 RC](https://img.shields.io/badge/CPR-3.70.0--rc.4_to_3.70.1_RC-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.70.0)
+[![CPR 3.71.0](https://img.shields.io/badge/CPR-3.71.0-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.71.0)
 
 在 **Codex Proxy RS（CPR）** 管理页面中，批量检测账户的模型输出、查看指纹匹配结果，并按自定义规则执行复测、定时检查和账户处理。项目支持 [lm-detector](https://github.com/Ikaleio/lm-detector) 数字指纹检测、音频输入能力检测和主动 `top_p` 检测。
 
@@ -53,8 +53,8 @@
 
 | 项目 | 当前构建版本要求 |
 | --- | --- |
-| 插件版本 | **3.8.0** |
-| CPR 宿主 | **3.70.0-rc.4、3.70.0 正式版、3.70.1-rc.N**（RPC v9） |
+| 插件版本 | **1.0.1**（本分支，基于上游 3.8.0） |
+| CPR 宿主 | **3.71.0 正式版**（RPC v9） |
 | 平台 | **Linux x86_64 或 ARM64，glibc 2.36+** |
 | 运行模式 | `trustedProcess` |
 | 评分内核 | lm-detector Rust 原生实现，内置参考库与检测器，无需 Python 或额外服务 |
@@ -63,9 +63,10 @@
 
 ### 更新现有实例
 
-上传对应架构的插件包，更新现有实例并重新启用，即可保留配置、计划、历史和指纹库。检测请求计入所选计量 Key 的用量。
+上传并接受对应架构的 v1.0.1 插件包后，在原实例的「版本」中选择 **1.0.1 → 确认切换**。本分支版本号低于上游 3.8.0，不依赖自动升级或「回退」入口。插件 ID 和私有状态格式沿用上游，配置、计划、历史和指纹库继续使用。操作顺序见 CPR 3.71.0 官方[版本与设置](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/docs/plugins.md#版本与设置)。检测请求计入所选计量 Key 的用量。
 
-- **[3.8.0](docs/releases/v3.8.0.md)** 支持 CPR 3.70.1 RC，优化账户加载、排班筛选和批量任务管理，检测队列移至账户列表上方。
+- **[1.0.1](docs/releases/v1.0.1.md)** 按 CPR 3.71.0 官方文档固定 SDK 与打包器，更新宿主范围；测试与双架构打包在 GitHub Actions 执行。
+- **[3.8.0](docs/releases/v3.8.0.md)** 上游版本，支持 CPR 3.70.1 RC，优化账户加载、排班筛选和批量任务管理，检测队列移至账户列表上方。
 - **[3.7.2](docs/releases/v3.7.2.md)** 适配 CPR 3.70.0 正式版的 RPC v9。
 
 完整版本记录见 [CHANGELOG](CHANGELOG.md)。

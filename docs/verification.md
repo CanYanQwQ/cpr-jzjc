@@ -1,3 +1,19 @@
+# v1.0.1 GitHub 验证
+
+目标宿主为 CPR 3.71.0 正式版。SDK 与官方 CLI 固定到标签对应的提交 [`8f13e01dc723aa819475e921c8bc2655e00089af`](https://github.com/zyycn/codex-proxy-rs/tree/8f13e01dc723aa819475e921c8bc2655e00089af)。
+
+按该提交的官方[清单文档](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/crates/gateway-plugin/sdk/docs/manifest.md)、[宿主合同](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/crates/gateway-plugin/runtime/plugin-host-compatibility.json)和[CLI 文档](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/apps/plugin-cli/README.md)核对：
+
+- 清单 v2、RPC v9；management v2、maintenance v1、observer v2、middleware v7（attempt）、scheduler v4。
+- 宿主范围精确为 `=3.71.0`，兼容性测试包含目标版本、构建元数据及不支持版本的边界。
+- SDK 与打包器使用相同固定提交，保留现有资源、目标架构及私有状态声明。
+
+本地未安装依赖、执行测试或构建。云端验证结果待 [GitHub Actions](https://github.com/CanYanQwQ/cpr-jzjc/actions/workflows/build.yml) 运行后补充；目前不声明测试通过。
+
+未在真实 CPR 实例安装或使用真实账户验证。下方为上游历史记录，不代表本分支 v1.0.1 的测试结果。
+
+---
+
 # v3.8.0 本地验证
 
 本次核对了 CPR [3.70.1 RC1](https://github.com/zyycn/codex-proxy-rs/commit/08c84d05c1aa424c8d2649482c2e0d66c70cc8ad) 和 [RC2](https://github.com/zyycn/codex-proxy-rs/commit/033213444a6cec04f6e0046dc710c39e4f5a55f1) 的 SDK 变更，两版协议均为 RPC v9。SDK 和打包工具沿用 CPR 3.70.0 正式版。清单使用单个 SemVer 范围，数字 RC 序号小于上界中的字母标识符。范围也能匹配部分更早的 3.70.1 预发布标识，仅对 RC 系列声明支持，排除 3.70.1 正式版。
