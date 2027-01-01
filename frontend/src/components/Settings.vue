@@ -789,7 +789,7 @@ function save() {
       </div>
       <div class="field">
         <ZSwitch v-model="confirmBeforeDetect" label="手动检测前弹出确认窗口" />
-        <span class="help">关闭后直接加入检测队列。计量 Key、检测方法和移组设置均沿用「检测进程」。</span>
+        <span class="help">关闭后直接加入检测队列。计量 Key 和检测方法在「高级检测参数」设置，移组规则在「传统检测方式 → 降智处理」设置。</span>
       </div>
     </section>
 

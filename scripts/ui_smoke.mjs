@@ -1385,7 +1385,7 @@ try {
     await detect.last().scrollIntoViewIfNeeded()
     await detect.last().click()
     await dialog.getByRole('button',{name:'不再弹出',exact:true}).click()
-    await dialog.getByText(/参数配置 → 触发方式 → 手动触发/).waitFor()
+    await dialog.getByText(/参数配置 → 传统检测方式 → 手动触发/).waitFor()
     await assertCentred()
     const buttons=await Promise.all(['不再弹出','恢复弹出','取消'].map(name=>dialog.getByRole('button',{name,exact:true}).boundingBox({timeout:500}).catch(()=>null)))
     assert(buttons[0]===null&&buttons[1].x<buttons[2].x)

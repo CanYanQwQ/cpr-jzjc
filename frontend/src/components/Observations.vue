@@ -103,7 +103,7 @@ function toggle(row?: PassiveAccount) {
         <span>没有找到匹配的记录。</span>
         <ZButton variant="text" @click="observedFilter=''; category='全部'">清除筛选</ZButton>
       </template>
-      <span v-else>{{ errorTrigger?.passive ? '暂无记录。收到符合规则的请求后，点击「刷新观测」查看。' : '暂无记录。可在「参数配置 → 触发方式 → 被动检测」启用观测。' }}</span>
+      <span v-else>{{ errorTrigger?.passive ? '暂无记录。收到符合规则的请求后，点击「刷新观测」查看。' : '暂无记录。可在「参数配置 → 传统检测方式 → 被动检测」启用观测。' }}</span>
     </div>
     <div v-else :key="category" class="records" role="region" aria-label="账户观测列表">
       <div class="line captions" aria-hidden="true"><span>账户</span><span>上游模型</span><span>请求数</span><span>协议</span><span class="preview">top_p</span><span class="preview">Safety Buffering</span><span>观测时间</span><span>规则结果</span></div>
