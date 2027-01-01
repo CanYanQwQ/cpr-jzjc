@@ -105,6 +105,16 @@ try {
     await page.waitForFunction(revision=>window.__fixture.bootstrap.configRevision>revision,before)
     await page.locator('section.cycle').waitFor()
   }
+  const readableTimes=async(values)=>{
+    const labels=['首次检测等待时间','正常账号检测间隔','降智账号复测间隔']
+    for(let index=0;index<labels.length;index++){
+      const input=page.getByRole('spinbutton',{name:labels[index],exact:true})
+      assert.equal(Number(await input.inputValue()),values[index],labels[index])
+      const box=await input.boundingBox()
+      assert.ok(box && box.width>=80 && box.height>=28 && box.height<=64,
+        `${labels[index]} unreadable: ${JSON.stringify(box)}`)
+    }
+  }
   await page.goto('http://plugin.test/')
   await page.getByText('alice@example.com',{exact:true}).first().waitFor()
   assert.equal((await calls()).filter(c=>c.method==='POST').length,0)
@@ -132,6 +142,11 @@ try {
   await targets(['正常目标A','正常目标B'])
   assert.match(await page.locator('.cycle-target-editor').innerText(),/不自动保存 CPR 原分组/)
   assert.deepEqual(await groupWrites(),[])
+  for(const viewport of [{width:1440,height:1050},{width:390,height:844}]){
+    await page.setViewportSize(viewport)
+    await readableTimes([17,0.75,3])
+  }
+  await page.setViewportSize({width:1440,height:1050})
   await save()
   const saved=await page.evaluate(()=>window.__fixture.bootstrap.config.cycle)
   assert.deepEqual([saved.initialDelayMinutes,saved.normalIntervalMinutes,saved.degradedIntervalMinutes],[17,45,4320])
@@ -151,7 +166,10 @@ try {
   assert.ok(!Object.hasOwn(await page.evaluate(()=>window.__fixture.bootstrap.config.cycle.accountGroups),'acct-b'))
   for(const viewport of [{width:1440,height:1050},{width:390,height:844}]){
     await page.setViewportSize(viewport)
+    await readableTimes([17,45,72])
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1))
+    await page.getByText('参数已保存。',{exact:true}).waitFor({state:'hidden'})
+    await page.evaluate(()=>window.scrollTo(0,0))
     await page.screenshot({path:resolve(shots,viewport.width===1440?'cycle-settings-desktop.png':'cycle-settings-mobile.png'),fullPage:true})
   }
 
@@ -179,6 +197,8 @@ try {
   for(const viewport of [{width:1440,height:1050},{width:390,height:844}]){
     await page.setViewportSize(viewport)
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1))
+    await page.getByText('参数已保存。',{exact:true}).waitFor({state:'hidden'})
+    await page.evaluate(()=>window.scrollTo(0,0))
     await page.screenshot({path:resolve(shots,viewport.width===1440?'cycle-accounts-desktop.png':'cycle-accounts-mobile.png'),fullPage:true})
   }
   // A deleted account must not leave an invalid manual target impossible to clear.

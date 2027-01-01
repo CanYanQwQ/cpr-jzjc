@@ -591,7 +591,7 @@ function save() {
           </div>
           <div v-for="field in cycleTimeFields" :key="field.key" class="field">
             <label class="field-label" :for="id('cycle-'+field.key)">{{ field.label }}</label>
-            <div class="inline-control">
+            <div class="cycle-time-control">
               <input :id="id('cycle-'+field.key)" class="control" type="number" :value="cycle[field.key] / cycleUnits[field.key]" :min="1 / cycleUnits[field.key]" :max="43200 / cycleUnits[field.key]" step="any"
                 :aria-describedby="id('cycle-'+field.key+'-help')" @input="setCycleTime(field.key,$event)">
               <ZSelect v-model="cycleUnits[field.key]" :options="timeUnitOptions" :aria-label="field.label+'单位'" />
@@ -1168,8 +1168,9 @@ function save() {
 .cycle-step-number { display: grid; place-items: center; flex: none; width: 24px; height: 24px; border-radius: 50%; background: var(--accent-tint); color: var(--accent-text); font-size: 13px; }
 .cycle-step > .help { margin: 8px 0 14px; }
 .cycle-step .grid { margin-top: 14px; }
-.cycle-step .inline-control > input { min-width: 0; flex: 1; width: 50%; }
 .cycle-step .inline-control > :last-child { min-width: 100px; }
+.cycle-time-control { display: grid; grid-template-columns: minmax(90px, 1fr) 132px; gap: 8px; min-width: 0; }
+.cycle-time-control > * { width: 100%; min-width: 0; }
 .cycle-target-editor { margin-top: 20px; padding: 16px; border-radius: var(--radius-md); background: var(--surface-fill); }
 .cycle-target-editor h5 { margin: 0; font-size: 14px; color: var(--label); }
 .cycle-target-editor > .plan-line { margin-top: 12px; }

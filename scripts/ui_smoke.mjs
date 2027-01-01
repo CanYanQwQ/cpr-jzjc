@@ -17,6 +17,20 @@ const browser=await chromium.launch({headless:true,args:['--no-sandbox']})
 try {
   const page=await browser.newPage({viewport:{width:1440,height:1050}})
   const errors=[];page.on('pageerror',e=>errors.push(e.message))
+  const reportDialog=page.getByRole('dialog',{name:'检测报告',exact:true})
+  async function reportReady() {
+    await reportDialog.waitFor()
+    await page.waitForFunction(()=>{
+      const dialog=document.querySelector('[role="dialog"]')
+      return dialog && !dialog.closest('.z-modal-enter-active') && dialog.contains(document.activeElement)
+    })
+    assert.ok(await reportDialog.evaluate(el=>el.contains(document.activeElement)))
+  }
+  async function closeReport() {
+    await reportReady()
+    await page.keyboard.press('Escape')
+    await reportDialog.waitFor({state:'hidden'})
+  }
   await page.addInitScript(f=>{
     f.revision=1
     if(location.search==='?migration')Object.assign(f.bootstrap.config,{reviewScheduleActions:true,autoMoveGroup:false})
@@ -182,6 +196,7 @@ try {
   assert.equal(await raceRow.locator('.group-pill').innerText(),'测试组')
 
   await raceRow.getByRole('button',{name:'报告',exact:true}).click()
+  await reportReady()
   await page.getByRole('button',{name:'刷新报告',exact:true}).waitFor()
   await page.evaluate(()=>{
     const f=window.__fixture
@@ -211,12 +226,13 @@ try {
         message:['上游模型 gpt-6.3-astra',transport,reason,'top_p = '+sample,'Safety Buffering = '+safety].join(' · ')}
     },{transport,reason,sample,safety})
     await page.getByRole('button',{name:'报告',exact:true}).first().click()
+    await reportReady()
     const detail=page.getByRole('region',{name:'触发来源',exact:true})
     await detail.getByText(reason,{exact:true}).waitFor()
     assert.deepEqual(await detail.locator('.signals dd').allTextContents().then(values=>values.map(v=>v.trim())),[sample,display])
     assert.ok(await detail.evaluate(el=>el.scrollWidth<=el.clientWidth+1))
     await detail.screenshot({path:resolve(shots,'observation-'+width+'.png'),animations:'disabled'})
-    await page.keyboard.press('Escape')
+    await closeReport()
     await detail.waitFor({state:'hidden'})
   }
   await page.setViewportSize({width:1440,height:1050})
@@ -860,9 +876,8 @@ try {
   await page.getByRole('button',{name:'检测历史',exact:true}).click()
   await page.evaluate(()=>{const r=window.__fixture.report;r.source='error_code';r.trigger={code:503,requestId:'req-trigger-503',message:'upstream connect error or disconnect/reset before headers',observedAt:Date.now()-120000}})
   await page.getByRole('button',{name:'报告',exact:true}).first().click()
+  await reportReady()
   await page.getByText('配置快照与版本',{exact:true}).waitFor()
-  const reportDialog=page.getByRole('dialog',{name:'检测报告',exact:true})
-  await reportDialog.waitFor()
   await assertNoUsage()
   const triggerBlock=reportDialog.getByRole('region',{name:'触发来源',exact:true})
   assert.match((await triggerBlock.innerText()).replace(/\s+/g,' '),/触发来源 HTTP 503 2 分钟前观察到 请求 ID req-trigger-503 错误信息 upstream connect error/)
@@ -877,7 +892,7 @@ try {
   assert.equal(await reportDialog.locator('.prob-row').count(),modelCount)
   await reportDialog.getByRole('button',{name:'收起',exact:true}).click()
   await page.screenshot({path:resolve(shots,'report.png'),fullPage:true,animations:'disabled'})
-  await page.keyboard.press('Escape')
+  await closeReport()
   await page.evaluate(()=>{
     const f=window.__fixture
     f.originalReport=structuredClone(f.report)
@@ -886,9 +901,10 @@ try {
     f.report.bankHash=f.report.bankCommit=null
   })
   await page.getByRole('button',{name:'报告',exact:true}).first().click()
+  await reportReady()
   await reportDialog.getByText('旧版检测记录',{exact:true}).waitFor()
   assert.doesNotMatch(await reportDialog.innerText(),/最高候选|模型排名|置信度|模型概率/)
-  await page.keyboard.press('Escape')
+  await closeReport()
   await page.evaluate(()=>{
     const r=window.__fixture.report
     r.config={...window.__fixture.originalReport.config,detectionMethod:'audio',requestModel:'gpt-6.3-astra'}
@@ -897,12 +913,13 @@ try {
     r.attempts=[{requestId:'req-audio',at:Date.now(),error:null,diagnostics:{audio:'too_short',kind:'audio',receivedBytes:161,elapsedMs:200}}]
   })
   await page.getByRole('button',{name:'报告',exact:true}).first().click()
+  await reportReady()
   await reportDialog.getByText('音频检测依据',{exact:true}).waitFor()
   await reportDialog.getByText('配置快照与版本',{exact:true}).click()
   assert.match(await reportDialog.innerText(),/audio_too_short/)
   assert.match(await reportDialog.innerText(),/demo.wav · 10 ms/)
   assert.doesNotMatch(await reportDialog.innerText(),/旧版检测记录|模型排名|置信度|模型概率/)
-  await page.keyboard.press('Escape')
+  await closeReport()
   await page.evaluate(()=>{
     const r=window.__fixture.report
     r.verdict=r.rounds[0].verdict='degraded'
@@ -911,11 +928,12 @@ try {
       outputBytes:4,receivedBytes:8806,elapsedMs:1200,budgetMs:60000}
   })
   await page.getByRole('button',{name:'报告',exact:true}).first().click()
+  await reportReady()
   await reportDialog.getByText('音频检测依据',{exact:true}).waitFor()
   assert.match(await reportDialog.innerText(),/模型回复 NONE，未识别到音频附件/)
   await reportDialog.getByText('请求记录（1）',{exact:true}).click()
   assert.match(await reportDialog.innerText(),/正文 4 B · 流数据 8\.6 KB/)
-  await page.keyboard.press('Escape')
+  await closeReport()
   await page.evaluate(()=>{
     const f=window.__fixture
     const r=f.report
@@ -926,9 +944,10 @@ try {
     r.methodResults=[{method:'top_p',confirmation:false,verdict:'degraded',message:'命中降智信号'}]
   })
   await page.getByRole('button',{name:'报告',exact:true}).first().click()
+  await reportReady()
   await reportDialog.getByText('top_p = 0.98',{exact:true}).waitFor()
   await reportDialog.getByText('命中降智信号',{exact:true}).waitFor()
-  await page.keyboard.press('Escape')
+  await closeReport()
   await page.evaluate(()=>{window.__fixture.report=window.__fixture.originalReport})
   await page.evaluate(()=>{const r=window.__fixture.report;r.source='manual';delete r.trigger})
   await page.setViewportSize({width:430,height:932})
@@ -969,11 +988,11 @@ try {
   await page.screenshot({path:resolve(shots,'mobile-accounts.png'),fullPage:true})
   await page.getByRole('button',{name:'检测历史',exact:true}).click()
   await page.getByRole('button',{name:'报告',exact:true}).first().click()
+  await reportReady()
   await page.getByRole('dialog',{name:'检测报告',exact:true}).waitFor()
   await checkMobileWidth()
   await page.screenshot({path:resolve(shots,'mobile-report.png'),animations:'disabled'})
-  await page.keyboard.press('Escape')
-  await page.getByRole('dialog',{name:'检测报告',exact:true}).waitFor({state:'hidden'})
+  await closeReport()
   await page.getByRole('button',{name:'账户检测',exact:true}).click()
   // A live task must update the list and an already open report without clicks.
   await page.setViewportSize({width:1440,height:1050})
@@ -1113,6 +1132,7 @@ try {
   })
   await page.locator('.detection-source').filter({hasText:/^手动$/}).waitFor({timeout:2500})
   await page.getByRole('button',{name:'报告',exact:true}).click()
+  await reportReady()
   await page.getByText('配置快照与版本',{exact:true}).waitFor()
   const reportsBeforeRetry=await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/report').length)
   await page.evaluate(()=>{

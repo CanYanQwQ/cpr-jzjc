@@ -58,6 +58,12 @@ const cycleTargets = (a: Account) => {
   const cycle = config.value?.cycle
   return cycle?.accountGroups[a.id]?.length ? cycle.accountGroups[a.id] : cycle?.fallbackGroupId ? [cycle.fallbackGroupId] : []
 }
+function cycleInterval(minutes?: number) {
+  if (minutes == null) return '—'
+  if (minutes % 1440 === 0) return `${minutes / 1440}天`
+  if (minutes % 60 === 0) return `${minutes / 60}小时`
+  return `${minutes}分钟`
+}
 function cycleWait(a: Account) {
   const state = cycleOf(a)
   if (state?.jobId) return ['moving', 'error'].includes(state.state) ? '先完成归组，再安排下次检测' : '本轮完成并归组后安排下次'
@@ -838,8 +844,8 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
         <div v-if="cycleEnabled" class="ov-tile ov-status trigger-tile tone-success">
           <span class="ov-head"><span class="ov-icon"><Fingerprint :size="15" /></span><span class="ov-label">循环规则</span><span class="pill tone-primary">指纹检测</span></span>
           <span class="ov-value ov-text">所有入口共用时钟</span>
-          <span class="ov-foot">首次等待 {{ config?.cycle?.initialDelayMinutes }} 分钟 · 正常 {{ config?.cycle?.normalIntervalMinutes }} 分钟</span>
-          <span class="ov-foot">降智 {{ config?.cycle?.degradedIntervalMinutes }} 分钟后复测</span>
+          <span class="ov-foot">首次等待 {{ cycleInterval(config?.cycle?.initialDelayMinutes) }} · 正常 {{ cycleInterval(config?.cycle?.normalIntervalMinutes) }}</span>
+          <span class="ov-foot">降智 {{ cycleInterval(config?.cycle?.degradedIntervalMinutes) }}后复测</span>
           <button type="button" class="ov-foot last-hit" @click="settingsSection='cycle';tab='settings'">查看与修改循环设置<ChevronRight :size="13" aria-hidden="true" /></button>
         </div>
         <div v-else class="ov-tile ov-status trigger-tile" :class="`tone-${triggerTone}`">
@@ -917,6 +923,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <template #plan="{row}"><span class="pill plan-pill" :style="planStyle(row.planType)" :title="row.planType || undefined">{{ row.planType || '未知' }}</span></template>
           <template #groups="{row}">
             <div class="cell-stack">
+              <span v-if="cycleEnabled" class="cell-sub cycle-current-label">CPR当前分组</span>
               <div class="tag-list">
                 <span v-for="g in row.groups" :key="g.id" class="pill group-pill" :title="g.name"
                   :class="g.id === (cycleEnabled ? config?.cycle?.degradedGroupId : config?.targetGroupId) ? 'tone-danger' : !cycleEnabled && g.id === config?.pendingGroupId ? 'test-group' : ''">{{ g.name }}</span>
