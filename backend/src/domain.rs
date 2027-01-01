@@ -1418,7 +1418,11 @@ impl Job {
             "inconclusive"
         }
         .into();
-        self.status = if self.test_results.iter().all(|result| result.error.is_some()) {
+        self.status = if self
+            .test_results
+            .iter()
+            .all(|result| result.error.is_some())
+        {
             "failed"
         } else {
             "completed"
@@ -1614,7 +1618,8 @@ impl Job {
             && self.verdict == "degraded"
             && self.cycle.is_none()
             && (self.config.detection_method == DetectionMethod::Fingerprint
-                || self.config.detection_method == DetectionMethod::Candy && self.source != "manual")
+                || self.config.detection_method == DetectionMethod::Candy
+                    && self.source != "manual")
             && self.config.target_group_id.is_empty()
         {
             parts.push("未配置降智目标，未移组".into());

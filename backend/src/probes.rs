@@ -50,9 +50,15 @@ mod tests {
 
     #[test]
     fn candy_requires_one_unambiguous_integer_answer() {
-        assert_eq!(candy_answer(r#"{"answer":21,"reason":"保证配对"}"#).unwrap(), 21);
+        assert_eq!(
+            candy_answer(r#"{"answer":21,"reason":"保证配对"}"#).unwrap(),
+            21
+        );
         assert_eq!(candy_answer(r#"{"answer":121}"#).unwrap(), 121);
-        assert_eq!(candy_answer(r#"{"answer":20,"reason":"文本里有21"}"#).unwrap(), 20);
+        assert_eq!(
+            candy_answer(r#"{"answer":20,"reason":"文本里有21"}"#).unwrap(),
+            20
+        );
         for text in [
             "",
             "答案是21",

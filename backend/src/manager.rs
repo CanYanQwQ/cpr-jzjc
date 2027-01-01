@@ -648,7 +648,10 @@ impl Manager {
         busy_on_arrival: &BTreeSet<String>,
         method: Option<DetectionMethod>,
     ) -> Result<Vec<String>, PluginFault> {
-        let diagnostic = matches!(method, Some(DetectionMethod::Candy | DetectionMethod::Pelican));
+        let diagnostic = matches!(
+            method,
+            Some(DetectionMethod::Candy | DetectionMethod::Pelican)
+        );
         if self.cycle_enabled() && !diagnostic {
             if request.is_empty()
                 || request.len() > 128
@@ -788,7 +791,10 @@ impl Manager {
             // Every new fingerprint source applies it after its final result.
             cfg.auto_move_group = !cfg.target_group_id.is_empty();
         }
-        if matches!(cfg.detection_method, DetectionMethod::Candy | DetectionMethod::Pelican) {
+        if matches!(
+            cfg.detection_method,
+            DetectionMethod::Candy | DetectionMethod::Pelican
+        ) {
             cfg.request_rejected_action = RequestRejectedAction::Continue;
         }
         // Auto-isolation also needs to recognize legacy accounts in the test group.
@@ -804,7 +810,10 @@ impl Manager {
         if !cfg.auto_restore || cfg.restore_original {
             cfg.normal_group_ids.clear();
         }
-        if matches!(cfg.detection_method, DetectionMethod::Audio | DetectionMethod::TopP) {
+        if matches!(
+            cfg.detection_method,
+            DetectionMethod::Audio | DetectionMethod::TopP
+        ) {
             cfg.request_model = ASTRA_MODEL.into();
         }
         cfg.validate(
@@ -842,21 +851,18 @@ impl Manager {
                     && job.config.detection_method == cfg.detection_method
             }) {
                 previous
-            } else if self
-                .jobs
-                .iter()
-                .any(|(j, _)| {
-                    j.id == legacy
-                        && j.source == source
-                        && j.config.detection_method == cfg.detection_method
-                })
-            {
+            } else if self.jobs.iter().any(|(j, _)| {
+                j.id == legacy
+                    && j.source == source
+                    && j.config.detection_method == cfg.detection_method
+            }) {
                 legacy
             } else {
                 format!(
                     "j-{}",
                     &banks::hash(
-                        format!("{source}:{}:{request}:{id}", cfg.detection_method.key()).as_bytes()
+                        format!("{source}:{}:{request}:{id}", cfg.detection_method.key())
+                            .as_bytes()
                     )[..32]
                 )
             };
@@ -878,9 +884,7 @@ impl Manager {
                 None => rows.iter().find(|a| a.id == *id),
             }
             .ok_or_else(|| fault(format!("账户已不存在：{id}")))?;
-            if a.schedule_blocked()
-                || matches!(a.status.as_str(), "quota_paused" | "disabled")
-            {
+            if a.schedule_blocked() || matches!(a.status.as_str(), "quota_paused" | "disabled") {
                 continue;
             }
             if !a.supported || !a.enabled {
@@ -1006,7 +1010,8 @@ impl Manager {
                 _ => None,
             }
         });
-        let previous_job = self.jobs
+        let previous_job = self
+            .jobs
             .iter()
             .map(|(job, _)| job)
             .filter(|job| {
@@ -2713,7 +2718,9 @@ impl Manager {
                     DetectionMethod::Candy => crate::probes::CANDY_PROMPT,
                     DetectionMethod::Pelican => crate::probes::PELICAN_PROMPT,
                     DetectionMethod::TopP => "Reply with only OK.",
-                    _ => "Answer only AUDIO if there is an audio attachment, otherwise answer NONE.",
+                    _ => {
+                        "Answer only AUDIO if there is an audio attachment, otherwise answer NONE."
+                    }
                 };
                 job.challenges = vec![Challenge {
                     id: format!("probe-{}", uuid::Uuid::new_v4()),

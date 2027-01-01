@@ -346,7 +346,9 @@ async fn handle_locked(
                     Some("fingerprint") => Ok(domain::DetectionMethod::Fingerprint),
                     Some("candy") => Ok(domain::DetectionMethod::Candy),
                     Some("pelican") => Ok(domain::DetectionMethod::Pelican),
-                    _ => Err(host::fault("手动测试方法须为 fingerprint、candy 或 pelican")),
+                    _ => Err(host::fault(
+                        "手动测试方法须为 fingerprint、candy 或 pelican",
+                    )),
                 })
                 .transpose()?;
             Ok(json!({"submitted":m.submit(h,ids,id,busy_on_arrival,method).await?}))
