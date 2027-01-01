@@ -1,6 +1,6 @@
 # 更新日志
 
-本分支基于上游 v3.8.0，以 v1.0.1 发布 CPR 3.71.0 适配。当前安装包见[本仓库 Releases](https://github.com/CanYanQwQ/cpr-jzjc/releases)，下方保留[上游版本记录](https://github.com/Victor-Tau/cpr-jzjc/releases)。当前用法见[使用指南](docs/usage.md)。
+本分支基于上游 v3.8.0，自 v1.0.1 起适配 CPR 3.71.0，v1.1.0 新增逐账号自动循环。当前安装包见[本仓库 Releases](https://github.com/CanYanQwQ/cpr-jzjc/releases)，下方保留[上游版本记录](https://github.com/Victor-Tau/cpr-jzjc/releases)。当前用法见[使用指南](docs/usage.md)。
 
 ## 宿主兼容性
 
@@ -8,6 +8,7 @@
 
 | 插件版本 | CPR 宿主范围 |
 | --- | --- |
+| 1.1.0（本分支） | 仅 3.71.0 正式版（RPC v9，middleware v7） |
 | 1.0.1（本分支） | 仅 3.71.0 正式版（RPC v9，middleware v7） |
 | 3.8.0 | 3.70.0-rc.4、3.70.0、3.70.1-rc.N（RPC v9，middleware v7） |
 | 3.7.2 | >=3.70.0-rc.4、<=3.70.0（RPC v9，middleware v7） |
@@ -73,6 +74,17 @@
 | 1.3.0–1.5.0 | >=3.29.1、<3.30.0 |
 
 升级时通过宿主更新现有插件实例，可保留兼容 schema 下的配置、计划、历史与指纹库。版本中特有的数据保留变化在对应条目注明。
+
+## [1.1.0](https://github.com/CanYanQwQ/cpr-jzjc/releases/tag/v1.1.0)
+
+- 新增逐账号指纹自动循环，首次等待、正常间隔和降智间隔分别可设置，默认 30 分钟、30 分钟、48 小时。已有账号从首次启用开始，新账号使用 CPR 服务端添加时间。
+- 正常去向改为手动逐账号多选目标，未设置时使用统一兜底组；确认降智进入降智组，恢复后回到正常循环，检测中不临时移组。
+- 独立保存账号结论、倒计时与待处理动作，历史清理、重启和配置修改不清零时钟；移组失败不重复发送检测请求。
+- 新增面向首次使用者的自动循环设置入口，明确区分 CPR 当前分组与插件目标，保留原有高级指纹、重试及并发设置。
+- 启用循环后统一接管触发，防止旧计划、被动和日志绕过账号冷却；旧功能配置保留，循环默认关闭。
+- GitHub Actions 执行双架构 RPC 测试与官方打包，并在 x86_64 运行 Chromium 桌面、移动页面回归。
+
+[详细说明](docs/releases/v1.1.0.md)
 
 ## [1.0.1](https://github.com/CanYanQwQ/cpr-jzjc/releases/tag/v1.0.1)
 

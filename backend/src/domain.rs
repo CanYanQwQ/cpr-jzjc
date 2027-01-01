@@ -132,6 +132,8 @@ impl DetectionMethod {
 pub struct Config {
     #[serde(flatten)]
     pub detection: DetectionConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<CycleConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schedules: Vec<Plan>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -170,6 +172,94 @@ pub struct Config {
     /// Manual return destination is independent of a detection job's policy.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub manual_restore_original: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct CycleConfig {
+    pub enabled: bool,
+    pub initial_delay_minutes: u32,
+    pub normal_interval_minutes: u32,
+    pub degraded_interval_minutes: u32,
+    pub scope: String,
+    pub account_ids: Vec<String>,
+    pub fallback_group_id: String,
+    pub degraded_group_id: String,
+    pub account_groups: BTreeMap<String, Vec<String>>,
+}
+
+impl Default for CycleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            initial_delay_minutes: 30,
+            normal_interval_minutes: 30,
+            degraded_interval_minutes: 2880,
+            scope: "all".into(),
+            account_ids: vec![],
+            fallback_group_id: String::new(),
+            degraded_group_id: String::new(),
+            account_groups: BTreeMap::new(),
+        }
+    }
+}
+
+impl CycleConfig {
+    pub fn includes(&self, account: &Account) -> bool {
+        account.supported
+            && (self.scope == "all" || self.account_ids.contains(&account.id))
+    }
+
+    pub fn normal_groups(&self, account_id: &str) -> Vec<String> {
+        self.account_groups
+            .get(account_id)
+            .filter(|groups| !groups.is_empty())
+            .cloned()
+            .unwrap_or_else(|| vec![self.fallback_group_id.clone()])
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if [
+            self.initial_delay_minutes,
+            self.normal_interval_minutes,
+            self.degraded_interval_minutes,
+        ]
+        .iter()
+        .any(|minutes| !(1..=43200).contains(minutes))
+        {
+            return Err("自动循环的时间须为 1–43200 分钟".into());
+        }
+        let valid_id = |id: &str| {
+            !id.is_empty() && id.len() <= 128 && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+        };
+        if !["all", "ids"].contains(&self.scope.as_str())
+            || self.account_ids.len() > 100_000
+            || self.account_ids.iter().any(|id| !valid_id(id))
+            || self.account_ids.iter().collect::<BTreeSet<_>>().len() != self.account_ids.len()
+        {
+            return Err("请选择有效的自动循环账户范围".into());
+        }
+        if self.enabled
+            && (self.scope == "ids" && self.account_ids.is_empty()
+                || !valid_id(&self.fallback_group_id)
+                || !valid_id(&self.degraded_group_id)
+                || self.fallback_group_id == self.degraded_group_id)
+        {
+            return Err("自动循环需要账户范围、不同的兜底分组和降智分组".into());
+        }
+        for (id, groups) in &self.account_groups {
+            if !valid_id(id)
+                || groups.len() > 100
+                || groups.iter().any(|group| {
+                    !valid_id(group) || group == &self.degraded_group_id
+                })
+                || groups.iter().collect::<BTreeSet<_>>().len() != groups.len()
+            {
+                return Err("账号正常目标组须为不含降智组的有效分组，最多 100 个".into());
+            }
+        }
+        Ok(())
+    }
 }
 // Retain the flat configuration wire format used by existing backups and reports.
 impl std::ops::Deref for Config {
@@ -394,6 +484,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             detection: DetectionConfig::default(),
+            cycle: None,
             schedules: vec![],
             review_schedule_actions: false,
             trigger_paused: false,
@@ -519,6 +610,33 @@ impl Config {
         }
     }
     pub fn validate(&self, model_ids: &[String]) -> Result<(), String> {
+        if let Some(cycle) = &self.cycle {
+            cycle.validate()?;
+            if cycle.enabled {
+                let mut fingerprint = self.clone();
+                fingerprint.detection_method = DetectionMethod::Fingerprint;
+                fingerprint.detection_methods.clear();
+                fingerprint.confirmation_method = None;
+                fingerprint.auto_disable = false;
+                fingerprint.auto_move_group = false;
+                fingerprint.auto_restore = false;
+                fingerprint.move_before_detection = false;
+                fingerprint.target_group_id.clear();
+                fingerprint.pending_group_id.clear();
+                fingerprint.normal_group_id.clear();
+                fingerprint.normal_group_ids.clear();
+                fingerprint.passive = None;
+                fingerprint.trigger_error_codes.clear();
+                fingerprint.trigger_plans.clear();
+                fingerprint.trigger_groups.clear();
+                fingerprint.trigger_cooldown_minutes = default_trigger_cooldown();
+                fingerprint.validate_detection(model_ids)?;
+                if self.key_id.is_empty() {
+                    return Err("请先选择自动循环使用的计量 Key".into());
+                }
+                return Ok(());
+            }
+        }
         self.validate_detection(model_ids)?;
         self.validate_schedule(&self.schedule)?;
         if !self.schedules.is_empty() && self.schedule != Schedule::default() {
@@ -770,6 +888,8 @@ pub struct Account {
     pub groups: Vec<Group>,
     pub supported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_duty: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -987,6 +1107,8 @@ pub struct Job {
     pub account_name: String,
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<CycleJob>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanSnapshot>,
     pub status: String,
     pub verdict: String,
@@ -1026,6 +1148,23 @@ pub struct Job {
     /// Log entry or passive observation that enqueued this job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<TriggerSource>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CycleJob {
+    pub due_at: u64,
+    pub normal_groups: Vec<String>,
+    pub degraded_group_id: String,
+    pub normal_interval_minutes: u32,
+    pub degraded_interval_minutes: u32,
+    pub expected_groups: Vec<String>,
+    #[serde(default)]
+    pub settled: bool,
+    #[serde(default)]
+    pub action_attempts: u32,
+    #[serde(default)]
+    pub next_action_at: u64,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1085,6 +1224,9 @@ fn no_action() -> String {
     "none".into()
 }
 impl Job {
+    pub fn cycle_unsettled(&self) -> bool {
+        self.cycle.as_ref().is_some_and(|cycle| !cycle.settled)
+    }
     pub fn has_method_workflow(&self) -> bool {
         self.config.methods().len() > 1 || self.config.confirmation_method.is_some()
     }
@@ -1568,6 +1710,7 @@ mod tests {
             plan_type: Some("pro".into()),
             groups: vec![],
             supported: true,
+            added_at: None,
             schedule_duty: None,
         };
         let mut f = Filter::default();

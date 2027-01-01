@@ -220,6 +220,11 @@ pub async fn account_page(
             groups: serde_json::from_value(a["groups"].clone())
                 .map_err(|_| fault("账户分组信息缺失或格式错误"))?,
             supported: a["provider"] == "openai",
+            added_at: a["addedAt"].as_str().and_then(|value| {
+                chrono::DateTime::parse_from_rfc3339(value)
+                    .ok()
+                    .and_then(|at| u64::try_from(at.timestamp_millis()).ok())
+            }),
             schedule_duty: a["scheduleDuty"].as_str().map(str::to_owned),
         });
     }

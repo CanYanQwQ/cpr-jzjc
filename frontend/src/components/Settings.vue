@@ -14,21 +14,24 @@ import { createRequestId } from '../request-id'
 import { emptySchedule, matchesSchedule, normalizeSchedules, period, useNormalGroupList } from '../schedules'
 import { api, date, statusLabels } from '../api'
 import { detectionMethodLabels, detectionMethodsOf, detectionModel } from '../types'
-import type { PassiveRule, Account, Bank, Banks, Config, DetectionMethod, SchedulePlan, ScheduleStates, ErrorTrigger, Group, TriggerCode } from '../types'
+import type { PassiveRule, Account, Bank, Banks, Config, CycleStatus, DetectionMethod, SchedulePlan, ScheduleStates, ErrorTrigger, Group, TriggerCode } from '../types'
 
-const props = defineProps<{ config: Config; scheduleStates: ScheduleStates; revision: number; banks: Banks; keys: { id: string; name: string }[]; accounts: Account[]; accountsReady: boolean; groups: Group[]; selected: string[]; nextDue: number | null; scheduleError: string | null; busy: boolean; errorTrigger?: ErrorTrigger; pending?: string }>()
+const props = defineProps<{ config: Config; cycleStatus?: CycleStatus; scheduleStates: ScheduleStates; revision: number; banks: Banks; keys: { id: string; name: string }[]; accounts: Account[]; accountsReady: boolean; groups: Group[]; selected: string[]; nextDue: number | null; scheduleError: string | null; busy: boolean; errorTrigger?: ErrorTrigger; pending?: string }>()
 const emit = defineEmits<{ save: [config: Config]; run:[id:string]; downgrade:[]; bank: [operation: 'check' | 'apply' | 'rollback' | 'builtin']; error: [message: string] }>()
 
 const uid = useId()
 const id = (name: string) => `${uid}-${name}`
 
 const sectionGroups = [
-  { label: '检测进程', items: [
+  { label: '开始使用', items: [
+    { key: 'cycle', label: '自动循环', icon: CalendarClock },
+  ] },
+  { label: '高级检测参数', items: [
     { key: 'request', label: '检测请求', icon: SlidersHorizontal },
     { key: 'rules', label: '降智检测', icon: ShieldAlert },
-    { key: 'actions', label: '降智处理', icon: UserX },
   ] },
-  { label: '触发方式', items: [
+  { label: '传统检测方式', items: [
+    { key: 'actions', label: '降智处理', icon: UserX },
     { key: 'manual', label: '手动触发', icon: MousePointerClick },
     { key: 'passive', label: '被动检测', icon: Activity },
     { key: 'trigger', label: '日志触发', icon: BellRing },
@@ -39,6 +42,7 @@ const sectionGroups = [
     { key: 'backup', label: '配置备份', icon: DatabaseBackup },
   ] },
 ]
+const legacySections = ['actions', 'manual', 'passive', 'trigger', 'schedule']
 const currentSection = defineModel<string>('section', { required: true })
 const savebar = ref<HTMLElement>()
 const panel = ref<HTMLElement>()
@@ -64,6 +68,10 @@ async function showFingerprintModel(field = 'model') {
 }
 
 function normalizeFilters(config: Config) {
+  config.cycle ??= {
+    enabled: false, initialDelayMinutes: 30, normalIntervalMinutes: 30, degradedIntervalMinutes: 2880,
+    scope: 'all', accountIds: [], fallbackGroupId: '', degradedGroupId: '', accountGroups: {},
+  }
   config.passive ??= {enabled:false, plans:[], groups:[], rules:['gpt-6.3-astra','gpt-6.2-astra','gpt-6.2-sol','gpt-6.1-sol'].map(model => {
     const target = model.endsWith('-astra') ? 0.98 : null
     return {model,safety:'auto',httpTopP:target,wsTopP:target}
@@ -97,6 +105,65 @@ function parseAliases(text: string): Record<string, string> | null {
 
 const cfg = ref<Config>(clone(props.config))
 normalizeFilters(cfg.value)
+const cycle = computed(() => cfg.value.cycle!)
+type CycleTimeKey = 'initialDelayMinutes' | 'normalIntervalMinutes' | 'degradedIntervalMinutes'
+const cycleTimeFields: { key: CycleTimeKey; label: string; help: string }[] = [
+  { key: 'initialDelayMinutes', label: '首次检测等待时间', help: '默认30分钟。已有账号从首次开启时计算；新增账号从 CPR 添加时间计算。' },
+  { key: 'normalIntervalMinutes', label: '正常账号检测间隔', help: '默认30分钟，从本轮检测及必要归组完成后重新计时。' },
+  { key: 'degradedIntervalMinutes', label: '降智账号复测间隔', help: '默认48小时，从本轮检测及隔离处理完成后重新计时。' },
+]
+const cycleUnits = ref<Record<CycleTimeKey, number>>({
+  initialDelayMinutes: 1, normalIntervalMinutes: 1, degradedIntervalMinutes: 60,
+})
+const timeUnitOptions = [{ value: 1, label: '分钟' }, { value: 60, label: '小时' }, { value: 1440, label: '天（24小时）' }]
+function setCycleTime(field: CycleTimeKey, event: Event) {
+  cycle.value[field] = Number((event.target as HTMLInputElement).value) * cycleUnits.value[field]
+}
+const cycleAccountSearch = ref('')
+const cycleAccountId = ref('')
+const targetNotice = ref('')
+const cycleAccounts = computed(() => props.accounts.filter(a => a.supported))
+const cycleAccountOptions = computed(() => {
+  const search = cycleAccountSearch.value.trim().toLowerCase()
+  const rows = cycleAccounts.value.filter(a => !search || `${a.name} ${a.email || ''} ${a.id}`.toLowerCase().includes(search)).slice(0, 200)
+  const selected = cycleAccounts.value.find(a => a.id === cycleAccountId.value)
+  if (selected && !rows.some(a => a.id === selected.id)) rows.unshift(selected)
+  return rows.map(a => ({ value: a.id, label: `${a.email || a.name} · ${a.id}` }))
+})
+const editingCycleAccount = computed(() => props.accounts.find(a => a.id === cycleAccountId.value))
+const cycleGroupSelection = computed({
+  get: () => cycle.value.accountGroups[cycleAccountId.value] ?? [],
+  set: (ids: string[]) => {
+    if (!cycleAccountId.value) return
+    if (ids.length) cycle.value.accountGroups[cycleAccountId.value] = ids
+    else delete cycle.value.accountGroups[cycleAccountId.value]
+    targetNotice.value = ''
+  },
+})
+const cycleGroupOptions = computed(() => [...props.groups.map(g => ({ value: g.id, label: g.name })), ...cycleGroupSelection.value
+  .filter(group => !props.groups.some(g => g.id === group)).map(value => ({ value, label: `已删除的分组 ${value}` }))])
+const selectedCycleAccounts = computed(() => props.accounts.filter(a => a.supported && props.selected.includes(a.id)))
+function copyCycleTargets() {
+  const ids = [...cycleGroupSelection.value]
+  for (const account of selectedCycleAccounts.value) {
+    if (ids.length) cycle.value.accountGroups[account.id] = [...ids]
+    else delete cycle.value.accountGroups[account.id]
+  }
+  targetNotice.value = `已将${ids.length ? '当前正常目标' : '使用兜底组的规则'}应用到所选 ${selectedCycleAccounts.value.length} 个账号。保存全部参数后生效，不会立即移组。`
+}
+const cycleGroupName = (group: string) => props.groups.find(g => g.id === group)?.name || (group ? `不可用分组 ${group}` : '尚未设置')
+const cycleError = computed(() => {
+  const c = cycle.value
+  if (!c.enabled) return ''
+  if (!cfg.value.keyId) return '请先选择检测使用的计量 Key。'
+  if (cycleTimeFields.some(f => !Number.isSafeInteger(c[f.key]) || c[f.key] < 1 || c[f.key] > 43200)) return '三个检测时间都须为1分钟至30天，换算后须为整分钟。'
+  if (c.scope === 'ids' && !c.accountIds.length) return '请选择需要管理的账号，或改为全部 OpenAI 账号。'
+  if (!c.fallbackGroupId || !c.degradedGroupId) return '请选择正常兜底组和降智隔离组。'
+  if (c.fallbackGroupId === c.degradedGroupId) return '正常兜底组和降智隔离组不能相同。'
+  if ([c.fallbackGroupId, c.degradedGroupId, ...Object.values(c.accountGroups).flat()].some(id => !props.groups.some(g => g.id === id))) return '目标分组已删除或不可用，请重新选择。'
+  if (Object.values(c.accountGroups).some(ids => ids.includes(c.degradedGroupId))) return '插件正常目标不能包含降智隔离组。'
+  return ''
+})
 const passive = computed(() => cfg.value.passive!)
 const safetyOptions = [
   {value:'auto',label:'自动（推荐）'},
@@ -220,6 +287,10 @@ function snapshot(config: Config, aliasMap: Record<string, string>) {
   // Order of these lists carries no meaning; ignore it for change detection.
   for (const list of [c.degradedModels, c.triggerPlans, c.triggerGroups, c.passive!.plans, c.passive!.groups, c.schedule.filter.plans, c.schedule.filter.groups]) list.sort()
   c.normalGroupIds!.sort()
+  if (c.cycle) {
+    c.cycle.accountIds.sort()
+    for (const ids of Object.values(c.cycle.accountGroups)) ids.sort()
+  }
   return stable(c)
 }
 const savedSnapshot = computed(() => snapshot(props.config, props.config.aliases))
@@ -402,13 +473,14 @@ async function fetchModels() {
   } finally { loadingModels.value = false }
 }
 function save() {
-  if (passiveError.value) {
+  if (cycleError.value) { showSection('cycle'); emit('error', cycleError.value); return }
+  if (!cycle.value.enabled && passiveError.value) {
     showSection('passive')
     emit('error',passiveError.value)
     return
   }
-  if (restoreError.value) { showSection('actions'); emit('error', restoreError.value); return }
-  if (invalidCodes.value.length) { showSection('trigger'); emit('error', `无效触发错误码 · ${invalidCodes.value.join('、')}`); return }
+  if (!cycle.value.enabled && restoreError.value) { showSection('actions'); emit('error', restoreError.value); return }
+  if (!cycle.value.enabled && invalidCodes.value.length) { showSection('trigger'); emit('error', `无效触发错误码 · ${invalidCodes.value.join('、')}`); return }
   cfg.value.requestModel = cfg.value.requestModel.trim()
   if (!cfg.value.requestModel || new TextEncoder().encode(cfg.value.requestModel).length > 128) {
     showFingerprintModel()
@@ -450,19 +522,161 @@ function save() {
       </div>
     </nav>
     <div :id="id('panel')" class="section-list">
-    <div v-if="cfg.reviewTestGroup" class="notice review-actions tone-warning block" role="status">
+    <section v-if="currentSection === 'cycle'" ref="panel" class="panel cycle" tabindex="-1" :aria-labelledby="id('cycle')">
+      <div class="panel-head">
+        <div class="panel-title"><span class="panel-icon"><CalendarClock :size="17" /></span><div>
+          <h3 :id="id('cycle')">逐账号自动循环</h3>
+          <p>首次等待 → 指纹检测 → 正常按短周期巡检，降智隔离后按长周期复测。</p>
+        </div></div>
+        <ZSwitch v-model="cycle.enabled" label="开启逐账号自动循环" />
+      </div>
+      <div class="notice tone-info block">
+        <Info :size="15" /><span>每个账号独立计时，分组不会同步倒计时。检测期间不移组；结果明确后再归组。开启并保存后，手动、被动、日志和旧定时入口都不能绕过到期时间。</span>
+      </div>
+      <div v-if="cycleStatus?.error" class="notice tone-warning block" role="status"><CircleAlert :size="15" /><span>{{ cycleStatus.error }}</span></div>
+
+      <div class="cycle-step">
+        <h4><span class="cycle-step-number">1</span>检测准备</h4>
+        <p class="help">选择可访问普通账号和降智隔离组的计量 Key。循环固定使用指纹检测，账号保持启用才能继续复测。</p>
+        <div class="grid">
+          <div class="field">
+            <span :id="id('cycle-key-label')" class="field-label">检测使用的计量 Key</span>
+            <ZSelect v-model="cfg.keyId" :options="keyOptions" placeholder="选择已有 Key" aria-label="检测使用的计量 Key" :aria-describedby="id('cycle-key-help')" />
+            <span :id="id('cycle-key-help')" class="help">检测请求消耗此 Key 的额度，Key 需允许访问所选模型和目标账号。</span>
+          </div>
+          <div class="field">
+            <span class="field-label">指纹检测模型</span>
+            <ZInput v-model="cfg.requestModel" placeholder="填写 Key 可访问的模型名" aria-label="循环指纹检测模型" :aria-describedby="id('cycle-model-help')" />
+            <span :id="id('cycle-model-help')" class="help">默认沿用现有指纹模型；可输入模型名或读取目录后选择。</span>
+          </div>
+          <div class="field">
+            <span class="field-label">从 Key 的模型目录选择</span>
+            <div class="inline-control">
+              <ZSelect :model-value="models.includes(cfg.requestModel) ? cfg.requestModel : undefined" :options="modelOptions" :disabled="!models.length"
+                placeholder="先读取目录" aria-label="循环模型目录" @update:model-value="value => { if (value) cfg.requestModel = value }" />
+              <ZButton :disabled="!cfg.keyId" :loading="loadingModels" @click="fetchModels">读取模型目录</ZButton>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="cycle-step">
+        <h4><span class="cycle-step-number">2</span>检测范围与时间</h4>
+        <div class="grid">
+          <div class="field span-all">
+            <span class="field-label">管理哪些账号</span>
+            <ZSelect v-model="cycle.scope" :options="[{value:'all',label:'全部 OpenAI 账号（自动纳入新增账号）'},{value:'ids',label:'仅指定账号'}]" aria-label="自动循环账号范围" />
+            <span class="help">按账号 ID 持续管理，移入隔离组或兜底组后不会退出循环。非 OpenAI 账号暂不支持。</span>
+          </div>
+          <div v-if="cycle.scope === 'ids'" class="field span-all">
+            <div class="field-row">
+              <span class="field-label">指定循环账号</span>
+              <span class="pill tone-neutral">已指定 {{ cycle.accountIds.length }} 个</span>
+              <ZButton size="small" :disabled="!accountsReady || !selectedCycleAccounts.length" @click="cycle.accountIds=selectedCycleAccounts.map(a=>a.id)">使用账户页所选（{{ selectedCycleAccounts.length }}）</ZButton>
+            </div>
+            <span class="help">先到「账户检测」勾选账号，再使用所选账号。指定范围不会自动加入其他新账号。</span>
+            <details class="disclosure cycle-ids">
+              <summary>查看或编辑账号 ID（高级）</summary>
+              <textarea class="control mono" :value="cycle.accountIds.join('\n')" rows="4" aria-label="指定循环账号ID" placeholder="每行一个账号 ID"
+                @input="cycle.accountIds=Array.from(new Set(($event.target as HTMLTextAreaElement).value.split(/\s+/).filter(Boolean)))" />
+            </details>
+          </div>
+          <div v-for="field in cycleTimeFields" :key="field.key" class="field">
+            <label class="field-label" :for="id('cycle-'+field.key)">{{ field.label }}</label>
+            <div class="inline-control">
+              <input :id="id('cycle-'+field.key)" class="control" type="number" :value="cycle[field.key] / cycleUnits[field.key]" :min="1 / cycleUnits[field.key]" :max="43200 / cycleUnits[field.key]" step="any"
+                :aria-describedby="id('cycle-'+field.key+'-help')" @input="setCycleTime(field.key,$event)">
+              <ZSelect v-model="cycleUnits[field.key]" :options="timeUnitOptions" :aria-label="field.label+'单位'" />
+            </div>
+            <span :id="id('cycle-'+field.key+'-help')" class="help">{{ field.help }} 可设1分钟至30天，换算后须为整分钟。</span>
+          </div>
+        </div>
+        <p class="help cycle-timing">首次启用时间：{{ date(cycleStatus?.firstEnabledAt) }}。首次启用前已有账号从此时等待；之后新增账号按 CPR 添加时间等待。发现时已经到期则排队一轮。</p>
+        <p class="help">修改周期不会重置已经排好的时间：首次等待用于新纳入的账号，新间隔从后续轮次开始使用。重启、关闭再开启和删除历史都保留倒计时。</p>
+      </div>
+
+      <div class="cycle-step">
+        <h4><span class="cycle-step-number">3</span>检测后移到哪里</h4>
+        <div class="notice tone-info block">
+          <FolderOpen :size="15" /><span><b>CPR当前分组</b>是账号实际归属；<b>插件正常目标</b>是你手动设置的检测后去向。这里选择的均是 CPR 已有分组，保存配置不会立即移组。</span>
+        </div>
+        <div class="grid">
+          <div class="field">
+            <span class="field-label">正常兜底组</span>
+            <ZSelect v-model="cycle.fallbackGroupId" :options="pendingOptions" aria-label="循环正常兜底组" :aria-describedby="id('cycle-fallback-help')" />
+            <span :id="id('cycle-fallback-help')" class="help">未设置账号正常目标时，明确正常或恢复后进入此组，即使 CPR 当前已有其他分组。</span>
+          </div>
+          <div class="field">
+            <span class="field-label">降智隔离组</span>
+            <ZSelect v-model="cycle.degradedGroupId" :options="pendingOptions" aria-label="循环降智隔离组" :aria-describedby="id('cycle-degraded-help')" />
+            <span :id="id('cycle-degraded-help')" class="help">确认降智后移入。不能与兜底组或任一账号的正常目标相同。</span>
+          </div>
+        </div>
+        <div class="cycle-target-editor">
+          <h5>为单个账号设置正常目标（可多选）</h5>
+          <div class="grid">
+            <div class="field">
+              <span class="field-label">搜索要设置的账号</span>
+              <ZInput v-model="cycleAccountSearch" clearable placeholder="名称、邮箱或 ID" aria-label="搜索正常目标账号" />
+              <span class="help">每次最多显示200个匹配项，账号较多时请先搜索。</span>
+            </div>
+            <div class="field">
+              <span class="field-label">选择账号</span>
+              <ZSelect v-model="cycleAccountId" :disabled="!accountsReady" :options="cycleAccountOptions" placeholder="选择要配置的账号" aria-label="正常目标账号" />
+            </div>
+            <div class="field span-all">
+              <span class="field-label">CPR当前分组（只读）</span>
+              <strong>{{ editingCycleAccount ? (editingCycleAccount.groups.map(g=>g.name).join('、') || '未分组') : '先选择账号' }}</strong>
+            </div>
+            <div class="field span-all">
+              <span class="field-label">插件正常目标组（手动，可多选）</span>
+              <ZSelect v-model="cycleGroupSelection" multiple clearable :disabled="!cycleAccountId" :options="cycleGroupOptions" placeholder="未设置，使用正常兜底组" aria-label="插件正常目标组" :aria-describedby="id('cycle-target-help')" />
+              <span :id="id('cycle-target-help')" class="help">选择几个，正常时就同时加入几个。留空使用兜底组「{{ cycleGroupName(cycle.fallbackGroupId) }}」。不自动保存 CPR 原分组。</span>
+            </div>
+          </div>
+          <div class="plan-line">
+            <ZButton size="small" :disabled="!cycleAccountId || !selectedCycleAccounts.length" @click="copyCycleTargets">应用当前目标到账户页所选（{{ selectedCycleAccounts.length }}）</ZButton>
+            <span class="help">批量设置只改插件目标，不立即改 CPR 分组。</span>
+          </div>
+          <p v-if="targetNotice" class="help" role="status">{{ targetNotice }}</p>
+        </div>
+        <p class="help">归组会替换账号当前的全部分组。检测失败、超时或证据不足保持分组；移组失败只重试移组。账号恢复正常后会移出降智组。</p>
+      </div>
+
+      <div class="cycle-step">
+        <h4><span class="cycle-step-number">4</span>高级参数（可保持默认）</h4>
+        <p class="help">需要调整指纹判定阈值、挑战数、失败重试、超时或并发时再进入。循环始终使用指纹检测，且不自动停用 CPR 账号。</p>
+        <div class="field">
+          <ZSwitch v-model="confirmBeforeDetect" label="手动点击检测时显示确认窗口" />
+          <span class="help">只影响页面确认提示，不会跳过账号的检测间隔或隔离冷却。</span>
+        </div>
+        <div class="button-row">
+          <ZButton size="small" @click="fingerprintOpen=true;generalOpen=true;showSection('rules')">指纹判定与重试</ZButton>
+          <ZButton size="small" @click="showSection('request')">请求超时与并发</ZButton>
+        </div>
+      </div>
+      <p v-if="cycleError" class="notice tone-danger block" role="alert">{{ cycleError }}</p>
+      <p class="help">完成设置后，点击上方「保存全部参数」。首次启用将开始首测等待；关闭后暂停新入队，已经提交的循环任务仍按原快照完成检测与归组，若需停止本轮请在队列中取消。已记录的时钟保留，到期后按宿主维护节奏与并发能力排队执行。</p>
+    </section>
+
+    <div v-if="cycle.enabled && legacySections.includes(currentSection)" class="notice review-actions tone-info block" role="status">
+      <Info :size="15" /><span>逐账号自动循环已接管调度和归组，以下传统设置暂不执行。已有配置保留，关闭循环后需要你手动重新开启相应计划或触发方式。</span>
+      <ZButton size="small" @click="showSection('cycle')">返回自动循环</ZButton>
+    </div>
+    <fieldset class="legacy-controls" :disabled="cycle.enabled && legacySections.includes(currentSection)">
+    <div v-if="!cycle.enabled && currentSection!=='cycle' && cfg.reviewTestGroup" class="notice review-actions tone-warning block" role="status">
       <TriangleAlert :size="15" />
       <span>待测试分组和未降智自动移回已改为四种触发方式共用。升级时已关闭这两项。请核对保留的分组，按需开启并保存。</span>
       <ZButton v-if="currentSection !== 'actions'" size="small" @click="showSection('actions')">核对待测试分组</ZButton>
       <ZButton v-else size="small" @click="cfg.reviewTestGroup=false">已核对分组</ZButton>
     </div>
-    <div v-if="cfg.reviewScheduleActions" class="notice review-actions tone-warning block" role="status">
+    <div v-if="!cycle.enabled && currentSection!=='cycle' && cfg.reviewScheduleActions" class="notice review-actions tone-warning block" role="status">
       <TriangleAlert :size="15" />
       <span>旧计划已改用全局检测参数。确认降智后自动移组当前{{ cfg.autoMoveGroup ? '开启' : '关闭' }}。请核对降智目标和正常分组。</span>
       <ZButton v-if="currentSection !== 'actions'" size="small" @click="showSection('actions')">核对降智处理</ZButton>
       <ZButton v-else size="small" @click="cfg.reviewScheduleActions=false">已核对，保存后不再提示</ZButton>
     </div>
-    <div v-if="cfg.triggerPaused" class="notice tone-warning block">
+    <div v-if="!cycle.enabled && currentSection!=='cycle' && cfg.triggerPaused" class="notice tone-warning block">
       <TriangleAlert :size="15" /><span>旧版配置迁移后，日志触发和被动复测已暂停，规则仍保留。请核对主动检测方法、账户处理与计划。</span>
       <ZButton size="small" @click="cfg.triggerPaused=false">保存后恢复触发</ZButton>
     </div>
@@ -574,7 +788,7 @@ function save() {
     <!-- 1. Request -->
     <section v-if="currentSection === 'request'" ref="panel" class="panel request" tabindex="-1" :aria-labelledby="id('request')">
       <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><SlidersHorizontal :size="17" /></span><div><h3 :id="id('request')">检测请求</h3><p>三种方法共用以下设置。指纹模型和采样参数可在「降智检测」中单独设置。</p></div></div>
+        <div class="panel-title"><span class="panel-icon"><SlidersHorizontal :size="17" /></span><div><h3 :id="id('request')">检测请求</h3><p>{{ cycle.enabled ? '自动循环使用这里的超时、并发与退避设置。循环周期请在「自动循环」设置。' : '三种方法共用以下设置。指纹模型和采样参数可在「降智检测」中单独设置。' }}</p></div></div>
         <ZButton size="small" @click="showFingerprintModel()">设置指纹模型</ZButton>
       </div>
       <div class="grid">
@@ -583,7 +797,7 @@ function save() {
           <ZSwitch v-model="cfg.adaptiveConcurrency" label="自适应并发与过载退避" />
           <span class="help">以并行检测数为上限，过载时降低并发，按上游建议延迟重试。关闭时使用固定并发和间隔。</span>
         </div>
-        <div v-for="f in requestNumbers" :key="f.key" class="field">
+        <div v-for="f in requestNumbers.filter(f=>!cycle.enabled || f.key!=='triggerCooldownMinutes')" :key="f.key" class="field">
           <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
           <input :id="id(f.key)" class="control" type="number" :min="f.min" :max="f.max" :step="f.step" :value="cfg[f.key]" :aria-describedby="id(`${f.key}-help`)" @input="number($event, f.key)">
           <span :id="id(`${f.key}-help`)" class="help" :class="{ detail: f.detail }" :title="f.detail">{{ f.help }}<Info v-if="f.detail" :size="12" class="help-icon" /></span>
@@ -594,12 +808,13 @@ function save() {
     <!-- 2. Verdict rules -->
     <section v-if="currentSection === 'rules'" ref="panel" class="panel rules" tabindex="-1" :aria-labelledby="id('rules')">
       <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><ShieldAlert :size="17" /></span><div><h3 :id="id('rules')">降智检测</h3><p>勾选至少一种初检方法。修改参数不会改变勾选状态。</p></div></div>
+        <div class="panel-title"><span class="panel-icon"><ShieldAlert :size="17" /></span><div><h3 :id="id('rules')">降智检测</h3><p>{{ cycle.enabled ? '自动循环固定使用指纹检测，可调整下方的判定规则、挑战数和重试预算。' : '勾选至少一种初检方法。修改参数不会改变勾选状态。' }}</p></div></div>
         <div class="panel-actions"><ZButton :disabled="busy" title="阈值 20% / 90%，确认 1 轮，复测 1 次，失败重试 4 次，保留账户调度，间隔 10 秒，监听过载错误码" @click="useDefaults"><template #icon><RotateCcw :size="14" /></template>使用默认规则</ZButton></div>
       </div>
       <div v-if="rulesNotice" class="notice tone-info block" role="status"><Info :size="15" /><span>{{ rulesNotice }}</span></div>
 
-      <div class="field rule-field detection-method-field">
+      <div v-if="cycle.enabled" class="notice tone-info block"><Fingerprint :size="15" /><span>自动循环固定使用指纹检测，不使用音频、top_p 或其他确认方法。下面的指纹判定和重试参数对循环生效。</span></div>
+      <div v-else class="field rule-field detection-method-field">
         <span :id="id('method')" class="field-label">检测方法</span>
         <div class="method-options" role="group" :aria-labelledby="id('method')">
           <label v-for="option in methodOptions" :key="option.value" class="method-option" :class="{ selected: selectedMethods.includes(option.value) }">
@@ -616,7 +831,7 @@ function save() {
         </div>
       </div>
 
-      <div class="grid method-flow">
+      <div v-if="!cycle.enabled" class="grid method-flow">
         <div class="field">
           <span :id="id('method-order')" class="field-label">检测顺序</span>
           <ol class="method-order" :aria-labelledby="id('method-order')">
@@ -704,7 +919,7 @@ function save() {
             <input :id="id(f.key)" class="control" type="number" :min="f.min" :max="f.max" :step="f.step" :value="cfg[f.key]" :aria-describedby="id(`${f.key}-help`)" @input="number($event, f.key)">
             <span :id="id(`${f.key}-help`)" class="help">{{ f.help }}</span>
           </div>
-          <div class="field span-all">
+          <div v-if="!cycle.enabled" class="field span-all">
             <span class="field-label">请求被拒绝后的处理</span>
             <ZSelect v-model="cfg.requestRejectedAction" :options="rejectedOptions" aria-label="请求被拒绝后的处理" />
             <span class="help">认证、Key 权限或模型参数被拒绝且失败重试耗尽后生效。保留调度时，已启用的定时或日志触发可在下次继续检测；停止调度后需在宿主手动恢复。此项独立于确认降智后的处理。</span>
@@ -930,12 +1145,28 @@ function save() {
       </div>
       <span v-else-if="!fileNotice" class="help">参数保存在宿主中，更新同一插件实例会自动沿用。</span>
     </section>
+    </fieldset>
     </div>
   </form>
 </template>
 
 <style scoped>
 
+.legacy-controls { border: 0; margin: 0; padding: 0; min-width: 0; }
+.legacy-controls:disabled { opacity: .6; }
+.cycle { --icon-color: #087f8c; }
+.cycle-step { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--separator); }
+.cycle-step h4 { display: flex; align-items: center; gap: 9px; margin: 0 0 12px; font-size: 15px; color: var(--label); }
+.cycle-step-number { display: grid; place-items: center; flex: none; width: 24px; height: 24px; border-radius: 50%; background: var(--accent-tint); color: var(--accent-text); font-size: 13px; }
+.cycle-step > .help { margin: 8px 0 14px; }
+.cycle-step .grid { margin-top: 14px; }
+.cycle-step .inline-control > input { min-width: 0; flex: 1; width: 50%; }
+.cycle-step .inline-control > :last-child { min-width: 100px; }
+.cycle-target-editor { margin-top: 20px; padding: 16px; border-radius: var(--radius-md); background: var(--surface-fill); }
+.cycle-target-editor h5 { margin: 0; font-size: 14px; color: var(--label); }
+.cycle-target-editor > .plan-line { margin-top: 12px; }
+.cycle-ids { margin-top: 8px; }
+.cycle-ids textarea { margin-top: 8px; }
 .manual { --icon-color: #007aa6; }
 /* ---------- Layout: save bar on top, source list on the left ---------- */
 .settings {

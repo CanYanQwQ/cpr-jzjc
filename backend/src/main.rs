@@ -43,9 +43,9 @@ fn cancel_source(body: &Value) -> Result<Option<&str>, PluginFault> {
     match body.get("source").filter(|value| !value.is_null()) {
         None => Ok(None),
         Some(value) => match value.as_str() {
-            Some(source @ ("manual" | "schedule" | "error_code" | "passive")) => Ok(Some(source)),
+            Some(source @ ("manual" | "schedule" | "error_code" | "passive" | "cycle")) => Ok(Some(source)),
             _ => Err(host::fault(
-                "检测来源必须为 manual、schedule、error_code 或 passive",
+                "检测来源必须为 manual、schedule、error_code、passive 或 cycle",
             )),
         },
     }
@@ -59,6 +59,7 @@ fn registration() -> ManagementRegistration {
         ("GET", "api/accounts"),
         ("GET", "api/models"),
         ("GET", "api/jobs"),
+        ("GET", "api/cycle"),
         ("GET", "api/progress"),
         ("GET", "api/report"),
         ("POST", "api/config"),
@@ -233,7 +234,14 @@ async fn handle_locked(
     busy_on_arrival: &std::collections::BTreeSet<String>,
 ) -> Result<Value, PluginFault> {
     let h = &call.host;
+    if m.cycle_enabled()
+        && call.request.method == "POST"
+        && matches!(call.request.path.as_str(), "api/move-normal" | "api/move-original" | "api/move-degraded" | "api/retry-disable" | "api/schedules/run" | "api/banks/downgrade")
+    {
+        return Err(host::fault("自动循环已接管检测和归组，请在自动循环设置中操作"));
+    }
     match (call.request.method.as_str(), call.request.path.as_str()) {
+        ("GET", "api/cycle") => Ok(m.cycle_status()),
         ("POST", "api/passive/reset") => {
             let account = body["accountId"]
                 .as_str()

@@ -67,3 +67,28 @@ assert.deepEqual((await api.accounts(cursor)).accounts,rows)
 assert.deepEqual(seen,[[0,50],[50,50],[50,10],[60,10],[60,10],[70,10]])
 install(()=>response({accounts:[rows[0],rows[0]],nextOffset:null}))
 await assert.rejects(api.accounts({...cursor,offset:0,rows:[]}),/账户列表发生变化/)
+
+const cycle={enabled:true,firstEnabledAt:1800000000000,error:null,accounts:[
+  {accountId:'a',state:'degraded',lastVerdict:'degraded',nextCheckAt:1800172800000,lastResultAt:1800000000000,jobId:null,error:null},
+]}
+install(input=>{
+  assert.equal(input.method,'GET')
+  assert.equal(input.path,'api/cycle')
+  assert.equal(input.body,undefined)
+  return response(cycle)
+})
+assert.deepEqual(await api.cycle(),cycle)
+assert.equal(calls.length,1)
+
+const cycleConfig={cycle:{enabled:true,initialDelayMinutes:37,normalIntervalMinutes:41,degradedIntervalMinutes:4320,
+  scope:'ids',accountIds:['a'],fallbackGroupId:'fallback',degradedGroupId:'isolated',
+  accountGroups:{a:['normal-a','normal-b']}}}
+install(input=>{
+  const data=JSON.parse(input.body)
+  assert.equal(input.method,'POST')
+  assert.equal(input.path,'api/config')
+  assert.deepEqual(data,{config:cycleConfig,revision:3})
+  return response({config:data.config,revision:4})
+})
+assert.deepEqual(await api.save(cycleConfig,3),{config:cycleConfig,revision:4})
+console.log('Account cycle: read-only status and custom intervals with multi-group configuration passed.')

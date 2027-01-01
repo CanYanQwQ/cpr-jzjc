@@ -26,6 +26,7 @@ export interface PassiveAccount {
 }
 export interface PassiveStatus { accounts: PassiveAccount[]; dropped: number; scopePending?: boolean }
 export interface Config {
+  cycle?: CycleConfig;
   triggerPaused?: boolean;
   passive?: { enabled: boolean; plans: string[]; groups: string[]; rules: PassiveRule[] };
   requestModel: string; keyId: string; temperature: number | null; reasoningEffort: string; maxOutputTokens: number; timeoutSeconds: number;
@@ -35,6 +36,32 @@ export interface Config {
   schedules?: SchedulePlan[]; reviewScheduleActions?: boolean; skipDetectConfirm?: boolean; manualRestoreOriginal?: boolean;
   schedule: { enabled: boolean; kind: string; intervalMinutes: number; time: string; timezone: string; scope: string; accountIds: string[]; filter: Filter };
   autoCheckUpdates: boolean; updateIntervalHours: number; mirrorPrefix: string; maxConcurrency: number; adaptiveConcurrency?: boolean; challengesPerRound: number;
+}
+export interface CycleConfig {
+  enabled: boolean;
+  initialDelayMinutes: number;
+  normalIntervalMinutes: number;
+  degradedIntervalMinutes: number;
+  scope: 'all' | 'ids';
+  accountIds: string[];
+  fallbackGroupId: string;
+  degradedGroupId: string;
+  accountGroups: Record<string, string[]>;
+}
+export interface CycleAccount {
+  accountId: string;
+  state: 'waiting_first' | 'healthy' | 'degraded' | 'queued' | 'running' | 'moving' | 'error' | 'paused';
+  lastVerdict: 'unknown' | 'healthy' | 'degraded';
+  nextCheckAt: number | null;
+  lastResultAt: number | null;
+  jobId: string | null;
+  error: string | null;
+}
+export interface CycleStatus {
+  enabled: boolean;
+  firstEnabledAt: number | null;
+  error: string | null;
+  accounts: CycleAccount[];
 }
 export type DetectionConfig = Pick<Config, 'requestModel' | 'detectionMethod' | 'detectionMethods' | 'confirmationMethod'>
 export interface SchedulePlan {
@@ -46,7 +73,7 @@ export interface ScheduleState {
 }
 export type ScheduleStates = Record<string, ScheduleState>
 export interface Group { id: string; name: string }
-export interface Account { scheduleDuty?: string; originalGroupIds?: string[]; id: string; name: string; email: string | null; provider: string; enabled: boolean; status: string; planType: string | null; groups: { id: string; name: string }[]; supported: boolean }
+export interface Account { addedAt?: number | null; scheduleDuty?: string; originalGroupIds?: string[]; id: string; name: string; email: string | null; provider: string; enabled: boolean; status: string; planType: string | null; groups: { id: string; name: string }[]; supported: boolean }
 export interface Model { id: string; label: string; family: string }
 export interface Bank { chunks?: number; rawBytes?: number; storedBytes?: number; hash: string; commit: string; builtAt: string; models: Model[]; calibrated?: boolean }
 export interface Banks { capacityBytes?: number; active: Bank; previous: Bank | null; builtin: Bank; engineCommit: string; update: { checkedAt: number | null; lastAttemptAt: number | null; error: string | null; available: Bank | null; added: string[]; removed: string[] } }
@@ -56,6 +83,6 @@ export interface Job { plan?: {id:string;name:string}; detectionMethod?: Detecti
 export interface TriggerSource { code: TriggerCode; requestId: string | null; message: string | null; observedAt: number }
 export interface ErrorTrigger { passive?: boolean; enabled: boolean; codes: TriggerCode[]; since: number | null; checkedAt: number | null; error: string | null; matchedAt: number | null; matchedAccount: string | null; matchedCode: TriggerCode | null; matchedTotal: number }
 export interface MethodResult { method: DetectionMethod; verdict: string; confirmation: boolean; message: string }
-export interface Report { originalGroupIds?: string[]; methodResults?: MethodResult[]; plan?: {id:string;name:string;autoRestore?:boolean}; trigger?: TriggerSource; source?: string; createdAt?: number; finishedAt?: number | null; roundAttempts?: number; progress?: Progress; id: string; accountId: string; accountName: string; status: string; verdict: string; message: string; config: Config; bankHash: string | null; bankCommit: string | null; engineCommit: string; disableState: string; disableError: string | null; groupState: string; triggerGroupVerified?: boolean; groupError: string | null; attempts: { requestId: string | null; at: number; error: string | null; diagnostics?: { audio?: AudioSignal; method?: DetectionMethod; topP?: number; kind: string; elapsedMs: number; receivedBytes: number; outputBytes?: number; reasoningBytes?: number; partial?: boolean; budgetMs: number | null; failure?: ProbeFailure } | null }[]; rounds: { audio?: AudioSignal; method?: DetectionMethod; topP?: number; confirmation?: boolean; number: number; verdict: string; finishedAt: number; score: null | { prediction: string; probability: number | null; decision?: string; rankingScore?: number | null; usedOutputs?: number; reason?: string; results: { model: string; label: string; family: string; probability: number | null; score?: number }[]; families: { family: string; display_name: string; probability: number }[] } }[] }
+export interface Report { cycle?: { dueAt: number; normalGroups: string[]; degradedGroupId: string }; originalGroupIds?: string[]; methodResults?: MethodResult[]; plan?: {id:string;name:string;autoRestore?:boolean}; trigger?: TriggerSource; source?: string; createdAt?: number; finishedAt?: number | null; roundAttempts?: number; progress?: Progress; id: string; accountId: string; accountName: string; status: string; verdict: string; message: string; config: Config; bankHash: string | null; bankCommit: string | null; engineCommit: string; disableState: string; disableError: string | null; groupState: string; triggerGroupVerified?: boolean; groupError: string | null; attempts: { requestId: string | null; at: number; error: string | null; diagnostics?: { audio?: AudioSignal; method?: DetectionMethod; topP?: number; kind: string; elapsedMs: number; receivedBytes: number; outputBytes?: number; reasoningBytes?: number; partial?: boolean; budgetMs: number | null; failure?: ProbeFailure } | null }[]; rounds: { audio?: AudioSignal; method?: DetectionMethod; topP?: number; confirmation?: boolean; number: number; verdict: string; finishedAt: number; score: null | { prediction: string; probability: number | null; decision?: string; rankingScore?: number | null; usedOutputs?: number; reason?: string; results: { model: string; label: string; family: string; probability: number | null; score?: number }[]; families: { family: string; display_name: string; probability: number }[] } }[] }
 export interface Bridge { version: number; theme: string; request(input: { method: string; path: string; query?: string; contentType?: string; body?: string }): Promise<{ status: number; contentType: string; body: ArrayBuffer }> }
 declare global { interface Window { codexProxyPlugin?: Bridge } }

@@ -20,6 +20,11 @@ def main():
         display_config["keyId"] = "key-test"
         display_config["normalGroupId"] = "group-test"
         display_config["schedule"].update(enabled=True, kind="interval", intervalMinutes=30)
+        display_config["cycle"] = {
+            "enabled": False, "initialDelayMinutes": 30, "normalIntervalMinutes": 30,
+            "degradedIntervalMinutes": 2880, "scope": "all", "accountIds": [],
+            "fallbackGroupId": "", "degradedGroupId": "", "accountGroups": {},
+        }
         sample_config = copy.deepcopy(display_config)
         sample_config.update(lowConfidencePercent=0, degradedPercent=0, retryDelaySeconds=0, challengesPerRound=3,
                              aliases={sample_config['requestModel']: 'gpt-5.6-luna'})
@@ -30,6 +35,11 @@ def main():
         bootstrap = host.request("api/bootstrap")
         bootstrap["config"] = display_config
         bootstrap["nextDue"] = int(time.time() * 1000) + 29 * 60 * 1000
+        bootstrap["groups"].extend([
+            {"id": "group-fallback", "name": "未配置账号兜底组"},
+            {"id": "group-normal-a", "name": "正常目标A"},
+            {"id": "group-normal-b", "name": "正常目标B"},
+        ])
         accounts = []
         for i in range(43):
             accounts.append({
@@ -37,12 +47,14 @@ def main():
                 "name": f"测试账户 {i}",
                 "email": "user@example.com" if i == 1 else f"account-{i}@example.com",
                 "provider": "openai", "supported": True,
+                "addedAt": int(time.time() * 1000) - i * 3600000,
                 "enabled": i % 7 != 0,
                 "status": "error" if i % 10 == 0 else "quota_exhausted" if i % 11 == 0 else "quota_paused" if i % 17 == 0 else "rate_limited" if i % 13 == 0 else "normal",
                 "planType": ["free", "plus", "pro", "team"][i % 4],
                 "groups": [{"id": f"group-{i % 3}", "name": ["默认组", "业务组", "备用组"][i % 3]}],
             })
-        fixture = {"bootstrap": bootstrap, "accounts": accounts, "report": host.request("api/report?id=" + job)}
+        fixture = {"bootstrap": bootstrap, "accounts": accounts, "report": host.request("api/report?id=" + job),
+                   "cycle": {"enabled": False, "firstEnabledAt": None, "error": None, "accounts": []}}
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(fixture, ensure_ascii=False, indent=2), encoding="utf-8")
         print(args.output)

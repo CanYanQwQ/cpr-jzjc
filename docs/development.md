@@ -41,6 +41,8 @@ Rust 与前端依赖分别由 `backend/Cargo.lock` 和 `frontend/pnpm-lock.yaml`
 
 ## 自动构建与发布
 
+本分支 v1.1.0 新增逐账号自动循环。循环使用已有指纹引擎和任务队列，单独持久保存账号时钟和待处理动作，旧计划在循环开启时停止自动调度。
+
 本分支 v1.0.1 适配 CPR 3.71.0。SDK 与官方打包器固定到该版本的提交 `8f13e01dc723aa819475e921c8bc2655e00089af`，清单范围为 `=3.71.0`。依据为官方[清单文档](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/crates/gateway-plugin/sdk/docs/manifest.md)、[宿主合同](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/crates/gateway-plugin/runtime/plugin-host-compatibility.json)及[打包文档](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/apps/plugin-cli/README.md)。
 
 本次适配的依赖安装、检查、测试和打包均交给 GitHub Actions，本地只编辑文件。下方本地命令保留为开发参考。
@@ -50,6 +52,8 @@ Rust 与前端依赖分别由 `backend/Cargo.lock` 和 `frontend/pnpm-lock.yaml`
 双架构实现的本地构建、架构防错与发布流程验证见 [ARM64 验证记录](verification-arm64.md)。
 
 每个任务调用同一个 `scripts/package.sh`，检查 Rust、前端、评分及构建脚本，验证最终包的 ELF 架构、资源摘要和进程内启动评分，再执行最终包二进制的完整 RPC 回归。正式发布标签同样执行这些检查，不跳过测试。缓存键包含目标架构和依赖输入，两个任务使用各自工作区，不共享运行时和许可证输出。
+
+x86_64 任务还从本次包内二进制生成模拟页面数据，在 GitHub 容器内安装既有版本的 Playwright 和 Chromium，执行原有界面及自动循环回归，上传桌面、移动截图。开发者本机无需启动浏览器测试或编译。
 
 日常功能修改无需增加 ARM64 专用操作。维护者一次性在仓库规则中将 `Build x86_64-unknown-linux-gnu` 和 `Build aarch64-unknown-linux-gnu` 设为必需检查。
 
@@ -157,6 +161,32 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 
 插件 ID 为 `personal.modeltrace-health`，所有管理接口使用宿主管理员身份，路径相对插件实例命名空间。
 
+### 逐账号循环
+
+`config.cycle` 为可选对象，缺省保持原有行为。自动循环的配置与运行状态分离：
+
+```json
+{
+  "enabled": false,
+  "initialDelayMinutes": 30,
+  "normalIntervalMinutes": 30,
+  "degradedIntervalMinutes": 2880,
+  "scope": "all",
+  "accountIds": [],
+  "fallbackGroupId": "",
+  "degradedGroupId": "",
+  "accountGroups": {}
+}
+```
+
+三个间隔均为 1–43200 的整分钟数。`scope` 为 `all` 或 `ids`，`accountIds` 仅在 `ids` 时限定检测范围。`accountGroups` 按账号 ID 保存手动多选的正常目标组；空列表和缺少该账号的条目都使用兜底组。循环不使用 `Origins` 自动捕获的原组信息。
+
+首次成功启用的时间保存在 `control/main.cycleStartedAt`，与开启配置同一次 CAS 写入。账号记录按稳定散列写入独立 `cycle` 命名空间的 64 个 `accounts-*` 分片，每片使用宿主返回的精确版本更新。历史回收不得移除仍未完成循环状态结算的任务。运行状态不包含账号凭据，配置导出不导出循环时钟。
+
+`GET api/cycle` 为只读接口，返回 `enabled`、`firstEnabledAt`、`error` 及 `accounts` 数组，支持现有管理响应分页。每个账号包含 `accountId`、`state`、`lastVerdict`、`nextCheckAt`、`lastResultAt`、`jobId` 和 `error`。前端将其与 CPR 实际账号列表按 ID 合并；周期刷新失败保留最后快照并显示错误，不将失败当作“未测”或“已到期”。
+
+账号添加时间来自 CPR 3.71.0 官方 `AccountView.addedAt`，按 RFC 3339 解析为毫秒，不能用会变动的 `updatedAt` 代替。证据见[目标版本账号视图](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/crates/gateway-api/src/admin/accounts/wire.rs)。状态版本校验和配额遵循官方[私有状态合同](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/crates/gateway-plugin/sdk/docs/capabilities.md#状态日志与迁移)。
+
 页面分别请求 `api/bootstrap` 和 `api/accounts`，配置返回后即可编辑。账户列表尚未就绪时，依赖该列表的筛选、匹配预览和执行按钮暂不可用。保存成功后，页面单独刷新进度，进度读取失败可自动重试。
 
 账户页以 `sync` 区分各次同步，`offset` 表示已收到的账户数，`limit` 取 50 或 10。`refresh=1` 绕过完整快照。界面缓存独立于后台读取和被动筛选。保留旧版不带 `limit` 的接口。
@@ -173,6 +203,7 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 
 | 方法 | 相对路径 | 用途 |
 | --- | --- | --- |
+| GET | `api/cycle` | 只读账号循环状态和下次时间，按 `accounts` 字段分页 |
 | GET | `api/bootstrap` / `api/accounts` / `api/models?keyId=...` | 配置、账户与可见模型目录 |
 | POST | `api/schedules/run` | `{id, revision, requestId}` 使用已保存的计划执行一次，返回本轮统计，保留定时点 |
 | POST | `api/banks/downgrade` | `{confirm:"2.2.1", revision}` 等任务完成后清理多计划和扩展存储，为降级做准备 |
@@ -188,7 +219,7 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 | POST | `api/move-original` | 传 `{accountIds, targetGroupIds}`，单账户也使用数组。页面按 `api/accounts` 返回的 `originalGroupIds` 分批，每批 1–1000 个账户，所有可移组账户的原分组必须与目标一致。返回 `{movedIds}` 供页面刷新核对 |
 | POST | `api/banks/check` / `api/banks/apply` / `api/banks/rollback` / `api/banks/builtin` | 检查、应用、回退或恢复内置库 |
 
-2.3.0 起，`config.schedules` 是计划数组。每项包含 `id`、`name`、`priority`、`schedule`、`detection` 和 `autoRestore`。空计划列表可省略。旧单计划从 `config.schedule` 迁移。管理页面通过 `api/bootstrap`、`api/jobs` 和 `api/progress` 的 `scheduleStates` 按 ID 读取下次时间、上次执行和跳过统计。历史记录中的 `plan` 保留提交时的计划信息。更新内置数据时需保证旧版无分片的任务引用仍可读取，2.2.1 数据保存在 `vendor/lmfpd/legacy/`。
+2.3.0 起，`config.schedules` 是计划数组，当前每项输出 `id`、`name`、`priority` 和 `schedule`。旧版 `detection`、`autoRestore` 仅兼容读取，不再作为计划覆盖执行。空计划列表可省略。旧单计划从 `config.schedule` 迁移。管理页面通过 `api/bootstrap`、`api/jobs` 和 `api/progress` 的 `scheduleStates` 按 ID 读取下次时间、上次执行和跳过统计。历史记录中的 `plan` 保留提交时的计划信息。更新内置数据时需保证旧版无分片的任务引用仍可读取，2.2.1 数据保存在 `vendor/lmfpd/legacy/`。
 
 1.14.0 起，`api/bootstrap`、`api/jobs` 与 `api/progress` 附带 `errorTrigger` 请求日志触发状态（最近读取、最近命中、累计触发次数与读取错误）。
 

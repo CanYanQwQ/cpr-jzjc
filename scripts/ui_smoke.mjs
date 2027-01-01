@@ -1,12 +1,13 @@
 // Run after installing Playwright in .cache/browser and generating .cache/ui-fixture.json.
 import { chromium } from '../.cache/browser/node_modules/playwright/index.mjs'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { readFile, mkdir } from 'node:fs/promises'
 import { resolve, extname } from 'node:path'
 import { createTheme, createThemeVars } from '../frontend/node_modules/@codex-proxy/ui/dist/theme/index.js'
 const root=resolve(import.meta.dirname,'..')
 // UI_DIST / UI_SHOTS let parallel builds run side by side without sharing frontend/dist.
 const dist=resolve(root,process.env.UI_DIST||'frontend/dist'),shots=resolve(root,process.env.UI_SHOTS||'.cache')
+await mkdir(shots,{recursive:true})
 const fixture=JSON.parse(await readFile(resolve(root,process.env.UI_FIXTURE||'.cache/ui-fixture.json'),'utf8'))
 // Expected top candidate comes from the fixture: it is whatever lm-detector scored for the mock reply.
 const topScore=fixture.report.rounds[0].score,topModel=topScore.prediction.replace(/[.]/g,'\\.'),topPercent=`${(topScore.probability*100).toFixed(1)}%`.replace('.','\\.')
@@ -66,6 +67,7 @@ try {
       }
       else if(input.path==='api/progress'){const revision='ui:'+f.revision,changed=new URLSearchParams(input.query).get('since')!==revision;result={revision,changed,dispatchReady:f.dispatchReady,jobs:changed?b.jobs:null,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}}
       else if(input.path==='api/jobs')result={jobs:b.jobs,banks:b.banks,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}
+      else if(input.path==='api/cycle')result=f.cycle || {enabled:false,firstEnabledAt:null,error:null,accounts:[]}
       else if(input.path==='api/passive')result={accounts:Array.from({length:65},(_,i)=>({accountId:i?'sample-'+i:'acct-test',requestId:i?'request-'+i:'request-passive',model:'gpt-6.3-astra',at:Date.now()-i*1000,reason:i===1?'Safety 已开启':'top_p 命中',normalCount:i===2?0:i===4?123456:120-i,abnormalCount:i===2||i===1?0:3+i,matched:i===2?null:i!==1,inScope:i!==3,signals:{websocket:i!==1,topP:0.98,explicit:i===1,safety:i===1?true:null}})),dropped:0}
       else if(input.path==='api/passive/reset')result={ok:true}
       else if(input.path==='api/report')result=f.report
@@ -119,6 +121,7 @@ try {
   await page.goto('http://plugin.test/?responsive')
   await page.waitForFunction(()=>window.failAccounts && window.pendingProgress.length===1)
   await page.getByRole('button',{name:'参数配置',exact:true}).click()
+  await page.getByRole('button',{name:'检测请求',exact:true}).click()
   const editCooldown=page.getByRole('spinbutton',{name:'检测冷却时间（分钟）',exact:true})
   await editCooldown.fill('17')
   await page.getByRole('button',{name:'日志触发',exact:true}).click()
@@ -525,18 +528,18 @@ try {
     await page.keyboard.press('Escape')
     await page.getByRole('listbox').waitFor({state:'hidden'})
   }
-  assert.deepEqual(await page.locator('.section-nav .nav-group h3').allTextContents(),['检测进程','触发方式','插件管理'])
+  assert.deepEqual(await page.locator('.section-nav .nav-group h3').allTextContents(),['开始使用','高级检测参数','传统检测方式','插件管理'])
   const sections = {request:'检测请求',rules:'降智检测',actions:'降智处理',manual:'手动触发',passive:'被动检测',trigger:'日志触发',schedule:'定时检测',bank:'指纹库',backup:'配置备份'}
   async function selectSection(key) {
     const nav=page.getByRole('navigation',{name:'参数分区'})
     await nav.getByRole('button',{name:sections[key],exact:true}).click()
     assert.equal(await nav.locator('[aria-current]').innerText(),sections[key])
-    const panel=page.locator('.section-list > section:visible')
+    const panel=page.locator('.section-list section.panel:visible')
     assert.equal(await panel.count(),1)
     assert.ok(await panel.evaluate((el,key)=>el.classList.contains(key) && el===document.activeElement &&
       el.getBoundingClientRect().top >= document.querySelector('.savebar').getBoundingClientRect().bottom,key),key)
   }
-  await page.locator('section.request').waitFor()
+  await selectSection('request')
   assert.doesNotMatch(await page.locator('.settings').innerText(),/共用一个检测进程|发送探测请求所用/)
   const cooldown=page.getByRole('spinbutton',{name:'检测冷却时间（分钟）',exact:true})
   await cooldown.fill('5')

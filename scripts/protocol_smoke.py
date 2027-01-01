@@ -16,6 +16,7 @@ import time
 import threading
 import unittest
 import wave
+from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlencode
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -80,6 +81,7 @@ class Host:
         self.disable_calls=0;self.fail_disable=False;self.sequence=1
         self.fail_put=None;self.model_read_delay=0;self.model_response_delay=0;self.callback_response_delay=0
         self.additional_accounts=[];self.error_logs=[];self.error_log_queries=[];self.fail_error_log=False
+        self.added_at='2026-01-01T00:00:00Z'
         self.groups=[{'id':'group-test','name':'测试组'},{'id':'group-degraded','name':'降智隔离组'}]
         self.memberships=['group-test'];self.move_calls=0;self.fail_move=False;self.ignore_move=False;self.updates=[]
         env=os.environ.copy()
@@ -287,7 +289,9 @@ class Host:
                 page=int(q['currentPage'][0]);size=int(q['pageSize'][0])
                 data={'items':self.error_logs[(page-1)*size:page*size],'currentPage':page,'pageSize':size,'total':len(self.error_logs)}
             elif '/accounts/batch-update' in uri:
-                update=json.loads(body);assert update['accountIds']==['acct-test'];self.updates.append(update)
+                update=json.loads(body)
+                assert update['accountIds'] and all(i in ['acct-test',*[a['id'] for a in self.additional_accounts]] for i in update['accountIds'])
+                self.updates.append(update)
                 if 'enabled' in update:
                     assert set(update)=={'accountIds','enabled'} and update['enabled'] is False
                     if self.fail_disable:raise SimulatedFault('permission denied')
@@ -297,7 +301,12 @@ class Host:
                     assert all(any(g['id']==i for g in self.groups) for i in update['groupIds'])
                     if self.fail_move:raise SimulatedFault('permission denied')
                     self.move_calls+=1
-                    if not self.ignore_move:self.memberships=update['groupIds']
+                    if not self.ignore_move:
+                        for account_id in update['accountIds']:
+                            if account_id=='acct-test':self.memberships=update['groupIds']
+                            else:
+                                account=next(a for a in self.additional_accounts if a['id']==account_id)
+                                account['groups']=[{'id':i,'name':i} for i in update['groupIds']]
                 else:raise AssertionError(update)
                 data={}
             elif uri.startswith('/api/admin/account-groups/options?'):
@@ -307,9 +316,11 @@ class Host:
             elif uri.startswith('/api/admin/accounts/detail?'):
                 from urllib.parse import urlparse, parse_qs
                 account_id=parse_qs(urlparse(uri).query)['accountId'][0];assert account_id in ['acct-test',*[a['id'] for a in self.additional_accounts]]
-                data={'account':{'id':account_id,'groups':[{'id':i,'name':i} for i in self.memberships]}}
+                groups=([{'id':i,'name':i} for i in self.memberships] if account_id=='acct-test'
+                        else next(a for a in self.additional_accounts if a['id']==account_id)['groups'])
+                data={'account':{'id':account_id,'groups':groups}}
             elif uri.startswith('/api/admin/accounts?'):
-                data={'items':[{'id':'acct-test','name':'test-account','email':'user@example.com','provider':'openai','authenticationKind':'oauth','enabled':self.enabled,'status':'normal','planType':'plus','groups':[{'id':i,'name':i} for i in self.memberships]}],'total':1}
+                data={'items':[{'id':'acct-test','name':'test-account','email':'user@example.com','provider':'openai','authenticationKind':'oauth','enabled':self.enabled,'status':'normal','planType':'plus','addedAt':self.added_at,'groups':[{'id':i,'name':i} for i in self.memberships]}],'total':1}
                 data['items'].extend(self.additional_accounts);data['total']=len(data['items'])
             else:raise AssertionError(uri)
             return {'status':200,'version':'HTTP/1.1','headers':[],'body':{'kind':'handle','handle':self.stream(raw({'code':200,'data':data}))},'response':None,'session':False},b''
@@ -386,6 +397,264 @@ class Integration(unittest.TestCase):
         self.host.request('api/banks/builtin',{})
         cfg=dict(degradedModels=[m['id'] for m in json.loads(self.host.bank)['models']],lowConfidencePercent=0,degradedPercent=0)
         cfg.update(overrides);return self.config(**cfg)
+
+    def cycle_config(self, cycle=None, degraded=False, **overrides):
+        for group in ['group-fallback','group-normal-a','group-normal-b']:
+            if not any(g['id']==group for g in self.host.groups):self.host.groups.append(dict(id=group,name=group))
+        settings=dict(enabled=True,initialDelayMinutes=30,normalIntervalMinutes=30,
+                      degradedIntervalMinutes=2880,scope='all',accountIds=[],
+                      fallbackGroupId='group-fallback',degradedGroupId='group-degraded',accountGroups={})
+        settings.update(cycle or {})
+        models=[m['id'] for m in json.loads(self.host.bank)['models']]
+        # The requested model is exempt from the degraded list. This makes a
+        # healthy round independent of the fingerprint bank's highest candidate.
+        detection=dict(requestModel='cycle-fingerprint-model',aliases={} if degraded else {'cycle-fingerprint-model':models[0]},
+                       degradedModels=models if degraded else [models[0]],lowConfidencePercent=0,
+                       degradedPercent=0,lowConfidenceRetries=0,failureRetries=0,cycle=settings)
+        detection.update(overrides)
+        config=self.config(**detection)
+        self.host.tick()
+        return config
+
+    def cycle_rows(self):
+        return {row['accountId']:row for row in self.host.request('api/cycle')['accounts']}
+
+    def cycle_restart(self, due=(), edit=None):
+        old=self.host
+        old.close()
+        state=copy.deepcopy(old.state)
+        found=set()
+        for (namespace,_),record in state.items():
+            if namespace=='cycle':
+                for account_id,row in record['value'].items():
+                    if account_id in due:
+                        row['nextCheckAt']=1
+                        found.add(account_id)
+        self.assertEqual(found,set(due))
+        if edit:edit(state)
+        self.host=Host(state=state)
+        self.addCleanup(self.host.close)
+        for field in ['groups','memberships','additional_accounts','added_at','enabled','identity','model_like',
+                      'executions','updates','move_calls','disable_calls','fail_model','fail_move','ignore_move']:
+            setattr(self.host,field,copy.deepcopy(getattr(old,field)))
+        return self.host
+
+    def test_cycle_status_is_read_only_and_config_validates(self):
+        before=copy.deepcopy(self.host.state)
+        status=self.host.request('api/cycle')
+        self.assertFalse(status['enabled'])
+        self.assertIsNone(status['firstEnabledAt'])
+        self.assertEqual(status['accounts'],[])
+        self.host.request('api/cycle')
+        self.assertEqual(self.host.state,before)
+        self.assertFalse(self.host.executions or self.host.updates)
+        saved=self.cycle_config()
+        for field in ['initialDelayMinutes','normalIntervalMinutes','degradedIntervalMinutes']:
+            for invalid in [0,43201]:
+                cfg=copy.deepcopy(saved);cfg['cycle'][field]=invalid
+                self.host.request('api/config/preview',dict(config=cfg),ok=False)
+        for change in [dict(fallbackGroupId='group-degraded'),dict(degradedGroupId='missing'),
+                       dict(scope='ids',accountIds=[]),dict(accountGroups={'acct-test':['group-degraded']})]:
+            cfg=copy.deepcopy(saved);cfg['cycle'].update(change)
+            self.host.request('api/config',dict(config=cfg,revision=self.host.request('api/bootstrap')['configRevision']),ok=False)
+
+    def test_cycle_existing_accounts_wait_and_config_does_not_reset_clocks(self):
+        cfg=self.cycle_config(dict(initialDelayMinutes=37,normalIntervalMinutes=41,degradedIntervalMinutes=3000))
+        status=self.host.request('api/cycle');row=self.cycle_rows()['acct-test']
+        self.assertEqual(row['nextCheckAt'],status['firstEnabledAt']+37*60000)
+        self.assertEqual(row['lastVerdict'],'unknown')
+        self.assertFalse(self.host.executions or self.host.updates)
+        self.assertEqual(self.host.memberships,['group-test'])
+        due=row['nextCheckAt']
+        cfg['cycle'].update(normalIntervalMinutes=43,accountGroups={'acct-test':['group-normal-a']})
+        self.config(cycle=cfg['cycle'])
+        self.assertEqual(self.cycle_rows()['acct-test']['nextCheckAt'],due)
+        cfg['cycle']['enabled']=False;self.config(cycle=cfg['cycle'])
+        cfg['cycle']['enabled']=True;self.config(cycle=cfg['cycle'])
+        self.cycle_restart()
+        self.assertEqual(self.host.request('api/cycle')['firstEnabledAt'],status['firstEnabledAt'])
+        self.assertEqual(self.cycle_rows()['acct-test']['nextCheckAt'],due)
+
+    def test_cycle_new_account_uses_added_at_and_has_its_own_clock(self):
+        self.cycle_config()
+        first=self.host.request('api/cycle')['firstEnabledAt']
+        old_due=self.cycle_rows()['acct-test']['nextCheckAt']
+        added=max(first+1,int(time.time()*1000))
+        self.host.additional_accounts=[dict(id='new-cycle',name='new',provider='openai',enabled=True,status='normal',
+                                           addedAt=datetime.fromtimestamp(added/1000,timezone.utc).isoformat(timespec='milliseconds'),groups=[])]
+        self.host.tick()
+        rows=self.cycle_rows()
+        self.assertEqual(rows['new-cycle']['nextCheckAt'],added+30*60000)
+        self.assertEqual(rows['acct-test']['nextCheckAt'],old_due)
+        self.assertGreater(rows['new-cycle']['nextCheckAt'],old_due)
+        self.assertFalse(self.host.executions or self.host.updates)
+
+    def test_cycle_late_discovery_runs_one_round_without_resetting_added_at(self):
+        self.cycle_config()
+        now_ms=int(time.time()*1000)
+        def past_start(state):
+            state['control','main']['value']['cycleStartedAt']=now_ms-3*3600000
+        self.cycle_restart(edit=past_start)
+        self.host.additional_accounts=[dict(id='late-cycle',name='late',provider='openai',enabled=True,status='normal',
+            addedAt=datetime.fromtimestamp((now_ms-31*60000)/1000,timezone.utc).isoformat(timespec='milliseconds'),groups=[])]
+        self.host.tick(2)
+        self.assertEqual([p['account_id'] for p,_ in self.host.executions],['late-cycle'])
+        row=self.cycle_rows()['late-cycle']
+        self.assertEqual(row['lastVerdict'],'healthy')
+        self.assertGreaterEqual(row['nextCheckAt'],row['lastResultAt']+30*60000)
+        self.assertEqual(next(a for a in self.host.additional_accounts if a['id']=='late-cycle')['groups'],
+                         [dict(id='group-fallback',name='group-fallback')])
+        self.host.tick()
+        self.assertEqual(len(self.host.executions),1)
+
+    def test_cycle_healthy_uses_manual_multiple_targets_without_pretest_move(self):
+        self.cycle_config(dict(accountGroups={'acct-test':['group-normal-a','group-normal-b']}))
+        self.cycle_restart(['acct-test'])
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.execute_stream':
+                self.assertEqual(self.host.memberships,['group-test'])
+                self.assertEqual(self.host.updates,[])
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.tick(2)
+        self.assertEqual(sorted(self.host.memberships),['group-normal-a','group-normal-b'])
+        row=self.cycle_rows()['acct-test']
+        self.assertEqual(row['lastVerdict'],'healthy')
+        self.assertGreaterEqual(row['nextCheckAt'],row['lastResultAt']+30*60000)
+        self.assertFalse(any(namespace=='control' and key.startswith('origins-') for namespace,key in self.host.state))
+        self.assertTrue(all(p['model']=='cycle-fingerprint-model' for p,_ in self.host.executions))
+
+    def test_cycle_empty_manual_target_uses_fallback_not_cpr_current_groups(self):
+        self.cycle_config(dict(accountGroups={'acct-test':[]}))
+        self.cycle_restart(['acct-test'])
+        self.host.tick(2)
+        self.assertEqual(self.host.memberships,['group-fallback'])
+        self.assertEqual(len(self.host.executions),1)
+        self.assertEqual(self.cycle_rows()['acct-test']['lastVerdict'],'healthy')
+        self.assertFalse(any(namespace=='control' and key.startswith('origins-') for namespace,key in self.host.state))
+
+    def test_cycle_degraded_cooldown_and_recovery_keep_id_scope(self):
+        self.cycle_config(dict(scope='ids',accountIds=['acct-test'],
+                               accountGroups={'acct-test':['group-normal-a','group-normal-b']}),degraded=True)
+        self.cycle_restart(['acct-test'])
+        self.host.tick(2)
+        row=self.cycle_rows()['acct-test']
+        self.assertEqual(row['lastVerdict'],'degraded')
+        self.assertEqual(self.host.memberships,['group-degraded'])
+        self.assertGreaterEqual(row['nextCheckAt'],row['lastResultAt']+2880*60000)
+        self.assertTrue(self.host.enabled)
+        self.assertEqual(self.host.disable_calls,0)
+        self.assertEqual(self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='too-early'))['submitted'],[])
+        model=json.loads(self.host.bank)['models'][0]['id']
+        self.config(aliases={'cycle-fingerprint-model':model},degradedModels=[model])
+        self.cycle_restart(['acct-test'])
+        self.host.tick(2)
+        row=self.cycle_rows()['acct-test']
+        self.assertEqual(row['lastVerdict'],'healthy')
+        self.assertEqual(sorted(self.host.memberships),['group-normal-a','group-normal-b'])
+        self.assertGreaterEqual(row['nextCheckAt'],row['lastResultAt']+30*60000)
+        self.assertEqual(len(self.host.executions),2)
+
+    def test_cycle_still_degraded_restarts_48_hours_without_redundant_move(self):
+        self.cycle_config(degraded=True)
+        self.cycle_restart(['acct-test']);self.host.tick(2)
+        before=self.cycle_rows()['acct-test']
+        self.cycle_restart(['acct-test']);self.host.tick(2)
+        after=self.cycle_rows()['acct-test']
+        self.assertEqual(after['lastVerdict'],'degraded')
+        self.assertGreaterEqual(after['lastResultAt'],before['lastResultAt'])
+        self.assertGreaterEqual(after['nextCheckAt'],after['lastResultAt']+2880*60000)
+        self.assertEqual(self.host.memberships,['group-degraded'])
+        self.assertEqual(self.host.move_calls,1)
+        self.assertEqual(len(self.host.executions),2)
+
+    def test_cycle_failed_recheck_does_not_release_degraded_account(self):
+        self.cycle_config(degraded=True)
+        self.cycle_restart(['acct-test']);self.host.tick(2)
+        previous=self.cycle_rows()['acct-test']['lastResultAt']
+        self.cycle_restart(['acct-test'])
+        self.host.fail_model=True
+        self.host.tick(2)
+        row=self.cycle_rows()['acct-test']
+        self.assertEqual(row['lastVerdict'],'degraded')
+        self.assertEqual(row['lastResultAt'],previous)
+        self.assertEqual(self.host.memberships,['group-degraded'])
+        self.assertTrue(self.host.enabled)
+        self.assertEqual(self.host.move_calls,1)
+        self.assertGreater(row['nextCheckAt'],int(time.time()*1000)+2879*60000)
+
+    def test_cycle_move_retry_survives_restart_without_another_probe(self):
+        self.cycle_config(dict(accountGroups={'acct-test':['group-normal-a']}))
+        self.cycle_restart(['acct-test']);self.host.fail_move=True;self.host.tick(2)
+        row=self.cycle_rows()['acct-test'];identity=row['jobId']
+        self.assertIsNotNone(identity)
+        self.host.request('api/delete',dict(id=identity),ok=False)
+        self.assertEqual(len(self.host.executions),1)
+        self.cycle_restart();self.host.fail_move=False
+        self.host.request('api/retry-group',dict(id=identity))
+        self.host.tick(2)
+        self.assertEqual(self.host.memberships,['group-normal-a'])
+        self.assertEqual(len(self.host.executions),1)
+        self.assertEqual(self.cycle_rows()['acct-test']['lastVerdict'],'healthy')
+
+    def test_cycle_lost_settlement_ack_does_not_advance_clock_again(self):
+        self.cycle_config()
+        self.cycle_restart(['acct-test'])
+        rejected=[]
+        def fail_once(key,value):
+            if key[0]=='jobs' and (value.get('cycle') or {}).get('settled') and not rejected:
+                rejected.append(key)
+                return True
+            return False
+        self.host.fail_put=fail_once
+        with self.assertRaises(AssertionError):self.host.tick()
+        self.assertEqual(len(rejected),1)
+        row=next(record['value']['acct-test'] for (namespace,_),record in self.host.state.items()
+                 if namespace=='cycle' and 'acct-test' in record['value'])
+        due=row['nextCheckAt']
+        self.assertIsNone(row['jobId'])
+        self.cycle_restart()
+        self.host.tick(2)
+        self.assertEqual(self.cycle_rows()['acct-test']['nextCheckAt'],due)
+        self.assertEqual(len(self.host.executions),1)
+        self.assertTrue(self.host.request('api/report?id='+rejected[0][1])['cycle']['settled'])
+
+    def test_cycle_history_deletion_and_restart_do_not_reset_next_check(self):
+        self.cycle_config()
+        self.cycle_restart(['acct-test']);self.host.tick(2)
+        before=self.cycle_rows()['acct-test']
+        jobs=self.host.request('api/jobs')['jobs']
+        self.host.request('api/delete',dict(ids=[j['id'] for j in jobs]))
+        self.assertEqual(self.host.request('api/jobs')['jobs'],[])
+        self.cycle_restart();self.host.tick()
+        after=self.cycle_rows()['acct-test']
+        self.assertEqual(after['nextCheckAt'],before['nextCheckAt'])
+        self.assertEqual(after['lastVerdict'],'healthy')
+        self.assertEqual(len(self.host.executions),1)
+
+    def test_cycle_cooling_blocks_manual_passive_log_and_legacy_moves(self):
+        self.cycle_config(passive=dict(enabled=True),triggerErrorCodes=[503],triggerCooldownMinutes=0)
+        before=self.cycle_rows()['acct-test']['nextCheckAt']
+        self.error_log('cycle-log',upstreamStatusCode=503)
+        self.passive_sample('cycle-passive')
+        result=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='cycle-manual'))
+        self.assertEqual(result['submitted'],[])
+        for endpoint in ['api/move-normal','api/move-degraded','api/move-original']:
+            self.host.request(endpoint,dict(accountIds=['acct-test'],targetGroupIds=['group-degraded']),ok=False)
+        self.host.tick(2)
+        self.assertFalse(self.host.executions or self.host.updates)
+        self.assertEqual(self.cycle_rows()['acct-test']['nextCheckAt'],before)
+
+    def test_cycle_cannot_enable_over_unfinished_legacy_task(self):
+        cfg=self.config()
+        self.submit()
+        cfg['cycle']=dict(enabled=True,initialDelayMinutes=30,normalIntervalMinutes=30,degradedIntervalMinutes=2880,
+                          scope='all',accountIds=[],fallbackGroupId='group-test',
+                          degradedGroupId='group-degraded',accountGroups={})
+        b=self.host.request('api/bootstrap')
+        self.host.request('api/config',dict(config=cfg,revision=b['configRevision']),ok=False)
+        self.assertFalse(self.host.executions or self.host.updates)
 
     def test_directory_pages_snapshot_and_live_duty(self):
         self.config()

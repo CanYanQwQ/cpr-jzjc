@@ -1,4 +1,5 @@
 mod origins;
+mod cycle;
 mod schedules;
 mod storage;
 use crate::progress::Progress;
@@ -36,6 +37,7 @@ enum Trigger<'a> {
     Schedule(&'a Plan),
     Passive,
     Log,
+    Cycle,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -43,6 +45,10 @@ enum Trigger<'a> {
 pub struct Control {
     pub config: Config,
     pub config_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_initialized_at: Option<u64>,
     pub job_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     inserting: Vec<Job>,
@@ -99,6 +105,8 @@ impl Default for Control {
         Self {
             config: Config::default(),
             config_revision: 0,
+            cycle_started_at: None,
+            cycle_initialized_at: None,
             job_ids: vec![],
             inserting: vec![],
             active_bank: b.hash.clone(),
@@ -134,6 +142,7 @@ pub struct Manager {
     last_job_source: Option<String>,
     /// Host instance ID, used to ignore this plugin's own probe failures.
     pub instance_id: String,
+    cycle_store: cycle::CycleStore,
 }
 impl Manager {
     pub fn new(progress: Arc<Progress>) -> Self {
@@ -152,6 +161,7 @@ impl Manager {
             request_window: std::time::Duration::ZERO,
             last_job_source: None,
             instance_id: String::new(),
+            cycle_store: Default::default(),
         }
     }
     /// Shared with the RPC layer so an interrupted maintenance callback can
@@ -226,6 +236,7 @@ impl Manager {
         }
         self.loaded = false;
         self.jobs.clear();
+        self.cycle_store = Default::default();
         self.passive.load(host).await?;
         if let Some(mut r) = host::state_get(host, "control", "main").await? {
             if let Some(config) = r.value.get_mut("config") {
@@ -292,6 +303,9 @@ impl Manager {
             banks::remove(host, &p).await?;
         }
         self.load_schedules();
+        if self.control.cycle_started_at.is_some() {
+            self.cycle_store.load(host).await?;
+        }
         self.control.pending_schedule = None;
         self.gc_banks(host).await?;
         self.loaded = true;
@@ -487,7 +501,11 @@ impl Manager {
         {
             return Err(fault("所选Key不存在或已停用"));
         }
-        Self::validate_target_group(host, &config, true).await?;
+        if let Some(cycle) = config.cycle.as_ref().filter(|cycle| cycle.enabled) {
+            Self::validate_cycle_groups(host, cycle).await?;
+        } else {
+            Self::validate_target_group(host, &config, true).await?;
+        }
         state = manager.lock().await;
         state.load(host).await?;
         if revision != state.control.config_revision {
@@ -497,10 +515,21 @@ impl Manager {
         if bank.hash != state.control.active_bank {
             return Err(fault("指纹库已切换，请刷新后重试"));
         }
+        if config.cycle.as_ref().is_some_and(|cycle| cycle.enabled)
+            && !state.cycle_enabled()
+            && state.jobs.iter().any(|(job, _)| {
+                job.cycle.is_none()
+                    && (job.active()
+                        || job.actions_pending()
+                        || job.group_state == "failed"
+                        || job.disable_state == "failed")
+            })
+        {
+            return Err(fault("请先完成或取消旧检测及待处理移组、停用操作，再开启自动循环"));
+        }
         // A stale revision or validation error is read-only. Once mutation
         // starts, any error (including pruning) requires a durable reload.
         state.loaded = false;
-        state.reconcile_schedules(&config);
         // Re-enabling starts from a fresh short window instead of replaying
         // errors logged while the trigger was off; disabling clears stale errors.
         match (
@@ -519,6 +548,22 @@ impl Manager {
         {
             state.dispatch = Default::default();
         }
+        if config.cycle.as_ref().is_some_and(|cycle| cycle.enabled)
+            && state.control.cycle_started_at.is_none()
+        {
+            state.control.cycle_started_at = Some(now());
+        }
+        if config.cycle.as_ref().is_some_and(|cycle| cycle.enabled) {
+            config.schedule.enabled = false;
+            for plan in &mut config.schedules {
+                plan.schedule.enabled = false;
+            }
+            if let Some(passive) = &mut config.passive {
+                passive.enabled = false;
+            }
+            config.trigger_paused = true;
+        }
+        state.reconcile_schedules(&config);
         state.control.config = config;
         state.refresh_schedule_summary();
         if serde_json::to_vec(&state.control).unwrap().len() > host::STATE_LIMIT {
@@ -544,7 +589,7 @@ impl Manager {
     fn account_busy(&self, id: &str) -> bool {
         self.jobs
             .iter()
-            .any(|(j, _)| j.account_id == id && (j.active() || j.actions_pending()))
+            .any(|(j, _)| j.account_id == id && (j.active() || j.actions_pending() || j.cycle_unsettled()))
     }
     pub async fn submit(
         &mut self,
@@ -553,6 +598,18 @@ impl Manager {
         request: &str,
         busy_on_arrival: &BTreeSet<String>,
     ) -> Result<Vec<String>, PluginFault> {
+        if self.cycle_enabled() {
+            if request.is_empty() || request.len() > 128 || ids.is_empty() || ids.len() > 500
+                || ids.iter().any(|id| id.is_empty() || id.len() > 128)
+                || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
+            {
+                return Err(fault("提交ID无效，或账户列表为空、重复、过长"));
+            }
+            return self.submit_cycle(host, &ids, Some(busy_on_arrival)).await;
+        }
+        if self.jobs.iter().any(|(job, _)| job.cycle_unsettled()) {
+            return Err(fault("自动循环仍有检测或移组待完成，请先处理后再使用旧检测"));
+        }
         let rows = host::accounts(host).await?;
         self.submit_from(host, ids, request, Trigger::Manual(busy_on_arrival), &rows)
             .await
@@ -565,11 +622,15 @@ impl Manager {
         trigger: Trigger<'_>,
         rows: &[Account],
     ) -> Result<Vec<String>, PluginFault> {
+        if self.cycle_enabled() && !matches!(trigger, Trigger::Cycle) {
+            return Err(fault("自动循环已接管检测，请等待该账号到期"));
+        }
         let (source, plan) = match trigger {
             Trigger::Manual(_) => ("manual", None),
             Trigger::Schedule(p) => ("schedule", Some(p)),
             Trigger::Passive => ("passive", None),
             Trigger::Log => ("error_code", None),
+            Trigger::Cycle => ("cycle", None),
         };
         if request.is_empty() || request.len() > 128 || ids.is_empty() || ids.len() > 500 {
             return Err(fault("提交ID无效，或账户数量不在1至500之间"));
@@ -586,6 +647,21 @@ impl Manager {
             passive: None,
             ..Config::default()
         };
+        if matches!(trigger, Trigger::Cycle) {
+            cfg.detection_method = DetectionMethod::Fingerprint;
+            cfg.detection_methods.clear();
+            cfg.confirmation_method = None;
+            cfg.auto_disable = false;
+            cfg.auto_move_group = false;
+            cfg.auto_restore = false;
+            cfg.move_before_detection = false;
+            cfg.restore_original = false;
+            cfg.request_rejected_action = RequestRejectedAction::Continue;
+            cfg.normal_group_id.clear();
+            cfg.normal_group_ids.clear();
+            cfg.target_group_id.clear();
+            cfg.pending_group_id.clear();
+        }
         // Auto-isolation also needs to recognize legacy accounts in the test group.
         if !cfg.move_before_detection && !cfg.auto_move_group {
             cfg.pending_group_id.clear();
@@ -669,9 +745,26 @@ impl Manager {
             let job = Job {
                 id: id.clone(),
                 active_top_p: cfg.uses_top_p(),
-                account_id: a.id,
-                account_name: a.email.filter(|s| !s.trim().is_empty()).unwrap_or(a.name),
+                account_id: a.id.clone(),
+                account_name: a.email.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| a.name.clone()),
                 source: source.into(),
+                cycle: if matches!(trigger, Trigger::Cycle) {
+                    let cycle = self.control.config.cycle.as_ref().unwrap();
+                    let record = self.cycle_store.get(&a.id).unwrap();
+                    Some(CycleJob {
+                        due_at: record.next_check_at.unwrap(),
+                        normal_groups: cycle.normal_groups(&a.id),
+                        degraded_group_id: cycle.degraded_group_id.clone(),
+                        normal_interval_minutes: cycle.normal_interval_minutes,
+                        degraded_interval_minutes: cycle.degraded_interval_minutes,
+                        expected_groups: a.groups.iter().map(|group| group.id.clone()).collect(),
+                        settled: false,
+                        action_attempts: 0,
+                        next_action_at: 0,
+                    })
+                } else {
+                    None
+                },
                 plan: plan.map(|p| PlanSnapshot {
                     id: p.id.clone(),
                     name: p.name.clone(),
@@ -737,7 +830,7 @@ impl Manager {
             .iter()
             .position(|(j, _)| j.id == id)
             .ok_or_else(|| fault("任务不存在"))?;
-        if self.jobs[i].0.active() || self.jobs[i].0.actions_pending() {
+        if self.jobs[i].0.active() || self.jobs[i].0.actions_pending() || self.jobs[i].0.cycle_unsettled() {
             return Err(fault("请先取消活动检测，或等待调度与移组操作结束"));
         }
         self.remove_jobs(host, &BTreeSet::from([id.to_owned()]))
@@ -753,7 +846,7 @@ impl Manager {
         let mut skipped = 0;
         for (j, _) in &self.jobs {
             if wanted.contains(j.id.as_str()) {
-                if j.active() || j.actions_pending() {
+                if j.active() || j.actions_pending() || j.cycle_unsettled() {
                     skipped += 1;
                 } else {
                     deleted.insert(j.id.clone());
@@ -1270,6 +1363,9 @@ impl Manager {
         Ok(a.enabled)
     }
     pub async fn disable(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
+        if self.cycle_enabled() || self.jobs[i].0.cycle.is_some() {
+            return Err(fault("自动循环保持账号启用，不执行停用操作"));
+        }
         self.disable_before(host, i, None).await
     }
     async fn disable_before(
@@ -1327,6 +1423,12 @@ impl Manager {
         self.save_job(host, i).await
     }
     pub async fn move_group(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
+        if self.jobs[i].0.cycle.is_some() {
+            return self.retry_cycle_group(host, i).await;
+        }
+        if self.cycle_enabled() {
+            return Err(fault("自动循环已接管归组，不能执行旧任务的移组"));
+        }
         self.move_group_before(host, i, None).await
     }
     async fn move_group_before(
@@ -1541,8 +1643,13 @@ impl Manager {
         self.recover_interrupted(host).await?;
         if maintenance {
             self.passive.flush(host).await?;
+            self.reconcile_cycle_jobs(host).await?;
             self.prune(host).await?;
-            self.poll_triggers(host).await?;
+            if self.cycle_enabled() {
+                self.run_cycle(host).await?;
+            } else if !self.jobs.iter().any(|(job, _)| job.cycle_unsettled()) {
+                self.poll_triggers(host).await?;
+            }
         }
         for i in 0..self.jobs.len() {
             if self.jobs[i].0.active() && self.progress.is_cancelled(&self.jobs[i].0.id) {
@@ -1552,7 +1659,9 @@ impl Manager {
                 self.save_job(host, i).await?;
             }
         }
-        if maintenance && self.control.next_due.is_some_and(|d| d <= now()) {
+        if maintenance && !self.cycle_enabled()
+            && !self.jobs.iter().any(|(job, _)| job.cycle_unsettled())
+            && self.control.next_due.is_some_and(|d| d <= now()) {
             self.run_due_plans(host).await?;
         }
         Ok(())
@@ -1587,7 +1696,7 @@ impl Manager {
             if let Some(i) = self
                 .jobs
                 .iter()
-                .position(|(j, _)| j.group_state == "pending")
+                .position(|(j, _)| j.group_state == "pending" && j.cycle.is_none())
             {
                 if self.remaining() < std::time::Duration::from_secs(6) {
                     break;
@@ -1656,6 +1765,7 @@ impl Manager {
         deferred: bool,
         idle: bool,
     ) -> Result<Option<Duration>, PluginFault> {
+        self.reconcile_cycle_jobs(host).await?;
         // A pass visits each job once, so even zero-delay retries cannot
         // jump ahead of accounts that have not had their first chance.
         if !deferred && let Some(delay) = self.next_dispatch_delay() {

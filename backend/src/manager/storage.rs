@@ -122,6 +122,7 @@ impl Manager {
             let size = serde_json::to_vec(j).unwrap().len();
             if !j.active()
                 && !j.actions_pending()
+                && !j.cycle_unsettled()
                 && j.disable_state != "failed"
                 && j.group_state != "failed"
                 && !replay.contains(j.id.as_str())
