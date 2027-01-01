@@ -199,6 +199,8 @@
 .cell-sub{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;max-width:100%;overflow:hidden;font-size:var(--text-footnote);line-height:1.5;color:var(--label-3);overflow-wrap:anywhere}
 .cell-sub.text-danger{color:var(--red-text)}
 .cell-sub.text-warning{color:var(--orange-text)}
+.cycle-current-label{display:none}
+@media(max-width:760px){.cycle-current-label{display:block}}
 .cell-method{font-size:var(--text-footnote);color:var(--label-3);white-space:nowrap}
 .cell-time{font-size:13px;color:var(--label);white-space:nowrap}
 .cand-inline{display:inline-flex;align-items:baseline;gap:6px;min-width:0;font-size:var(--text-footnote);color:var(--label-2)}
