@@ -8,6 +8,20 @@ import { createTheme, createThemeVars } from '../frontend/node_modules/@codex-pr
 const root=resolve(import.meta.dirname,'..')
 const dist=resolve(root,process.env.UI_DIST||'frontend/dist')
 const shots=resolve(root,process.env.UI_SHOTS||'.cache')
+const officialFrameCsp="default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline' data:; img-src data:; font-src data:; media-src data:; connect-src 'none'; worker-src 'none'; child-src 'none'; frame-src 'none'; object-src 'none'; manifest-src 'none'; base-uri 'none'; form-action 'none'"
+async function officialFrameDocument(){
+  let html=await readFile(resolve(dist,'index.html'),'utf8')
+  for(const match of [...html.matchAll(/<(script|link)\b[^>]*\b(src|href)=["']([^"']+)["'][^>]*>/gi)]){
+    const url=new URL(match[3],'http://plugin.test/')
+    assert.equal(url.origin,'http://plugin.test')
+    const resource=resolve(dist,'.'+url.pathname)
+    assert.ok(resource.startsWith(dist+'/'))
+    const bytes=await readFile(resource)
+    const mime=match[1].toLowerCase()==='script'?'text/javascript':'text/css'
+    html=html.replace(match[0],match[0].replace(match[3],`data:${mime};base64,${bytes.toString('base64')}`))
+  }
+  return html.replace(/<head(\s[^>]*)?>/i,head=>head+`<meta http-equiv="Content-Security-Policy" content="${officialFrameCsp}">`)
+}
 await mkdir(shots,{recursive:true})
 const fixture=JSON.parse(await readFile(resolve(root,process.env.UI_FIXTURE||'.cache/ui-fixture.json'),'utf8'))
 fixture.theme=createThemeVars(createTheme({scheme:'light'}).tokens)
@@ -17,6 +31,12 @@ try {
   const errors=[]
   page.on('pageerror',error=>errors.push(error.message))
   await page.addInitScript(f=>{
+    if(location.pathname==='/official-host.html'
+      || (location.href==='about:srcdoc' && window.name!=='cpr-official-frame'))return
+    window.__cspViolations=[]
+    document.addEventListener('securitypolicyviolation',event=>window.__cspViolations.push({
+      directive:event.effectiveDirective,blockedURI:event.blockedURI,
+    }))
     const b=f.bootstrap
     b.jobs=[]
     b.scheduleStates={}
@@ -35,7 +55,7 @@ try {
     }))
     f.cycle={enabled:false,firstEnabledAt:null,error:null,accounts:[]}
     f.reports={}
-    if(location.search==='?result-preview'){
+    if(location.search==='?result-preview' || window.name==='cpr-official-frame'){
       b.config.keyId=b.keys[0].id
       const reports={fingerprint:structuredClone(f.report),...structuredClone(f.diagnosticReports)}
       for(const [method,report] of Object.entries(reports)){
@@ -150,6 +170,12 @@ try {
   await page.route('http://plugin.test/**',async route=>{
     try {
       const url=new URL(route.request().url())
+      if(url.pathname==='/official-host.html'){
+        const document=await officialFrameDocument()
+        const escaped=document.replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;')
+        await route.fulfill({contentType:'text/html',body:`<!doctype html><html><body style="margin:0"><iframe name="cpr-official-frame" title="CPR官方隔离页面" sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="${escaped}" style="display:block;width:100%;height:100vh;border:0"></iframe></body></html>`})
+        return
+      }
       const file=resolve(dist,url.pathname==='/'?'index.html':'.'+url.pathname)
       assert.ok(file.startsWith(dist+'/'))
       await route.fulfill({body:await readFile(file),contentType:({
@@ -463,7 +489,9 @@ try {
   assert.doesNotMatch(source,/<script\b|\sonload=|preview\.invalid|<img\b|<a\b/i)
   assert.ok(source.includes('@keyframes') && source.includes('<animate'))
   assert.equal(await preview.evaluate(frame=>frame.contentDocument===null),true)
-  await page.frameLocator('iframe[title="鹈鹕静态预览"]').getByText('预览隔离标记',{exact:true}).waitFor()
+  const ordinaryPreview=page.frameLocator('iframe[title="鹈鹕静态预览"]')
+  await ordinaryPreview.getByText('预览隔离标记',{exact:true}).waitFor()
+  assert.equal(await ordinaryPreview.locator('body').evaluate(()=>typeof window.codexProxyPlugin),'undefined')
   await results.getByText('完整源码',{exact:true}).click()
   assert.ok((await results.locator('.rpt-json pre').first().innerText()).includes('window.__previewExecuted=true'))
   assert.equal(await page.evaluate(()=>window.__previewExecuted),undefined)
@@ -488,6 +516,57 @@ try {
   assert.deepEqual(previewRequests,[])
   await page.setViewportSize({width:1440,height:1050})
 
+  // Match CPR's real opaque srcdoc host and its exact restrictive resource policy.
+  const officialConsole=[]
+  const recordCsp=message=>{
+    if(/Content Security Policy|Refused to (?:frame|load|execute|apply)/i.test(message.text()))officialConsole.push(message.text())
+  }
+  page.on('console',recordCsp)
+  await page.goto('http://plugin.test/official-host.html')
+  const officialHost=page.locator('iframe[name="cpr-official-frame"]')
+  assert.equal(await officialHost.getAttribute('sandbox'),'allow-scripts')
+  assert.equal(await officialHost.getAttribute('referrerpolicy'),'no-referrer')
+  assert.equal(await officialHost.evaluate(frame=>frame.contentDocument===null),true)
+  const official=page.frameLocator('iframe[name="cpr-official-frame"]')
+  await official.getByRole('button',{name:'展开 alice@example.com 检测结果',exact:true}).click()
+  const officialResults=official.getByRole('region',{name:'检测结果详情',exact:true})
+  await officialResults.getByRole('tab',{name:'鹈鹕',exact:true}).click()
+  const hostedPreview=officialResults.locator('iframe[title="鹈鹕静态预览"]')
+  await hostedPreview.waitFor()
+  const hostedFrame=official.frameLocator('iframe[title="鹈鹕静态预览"]')
+  try {
+    await hostedFrame.getByText('预览隔离标记',{exact:true}).waitFor({timeout:8000})
+  } catch(error) {
+    console.log(JSON.stringify({officialHostPreview:'blocked',console:officialConsole,
+      csp:await official.locator('body').evaluate(()=>window.__cspViolations)},null,2))
+    await page.screenshot({path:resolve(shots,'official-host-preview-blocked.png'),fullPage:true})
+    throw error
+  }
+  assert.equal(await hostedPreview.getAttribute('sandbox'),'')
+  assert.equal(await hostedPreview.evaluate(frame=>frame.contentDocument===null),true)
+  const isolation=await hostedFrame.locator('body').evaluate(()=>{
+    let parentDenied=false,topDenied=false
+    try {void window.parent.codexProxyPlugin} catch {parentDenied=true}
+    try {void window.top.document} catch {topDenied=true}
+    return {ownBridge:typeof window.codexProxyPlugin,parentDenied,topDenied,ran:window.__previewExecuted??false}
+  })
+  assert.deepEqual(isolation,{ownBridge:'undefined',parentDenied:true,topDenied:true,ran:false})
+  const motion=await hostedFrame.locator('svg.bird').evaluate(async element=>{
+    const before=getComputedStyle(element).transform
+    await new Promise(resolve=>setTimeout(resolve,120))
+    const style=getComputedStyle(element),box=element.getBoundingClientRect()
+    return {before,after:style.transform,name:style.animationName,width:box.width,height:box.height}
+  })
+  assert.equal(motion.name,'move')
+  assert.notEqual(motion.before,motion.after,'CSS animation must advance under the real host CSP')
+  assert.ok(motion.width>0 && motion.height>0,'static SVG must be visibly rendered')
+  assert.deepEqual(await official.locator('body').evaluate(()=>window.__cspViolations),[])
+  assert.deepEqual(officialConsole,[])
+  assert.deepEqual(previewRequests,[])
+  assert.equal(await official.locator('body').evaluate(()=>window.__calls.filter(call=>call.method==='POST').length),0)
+  await page.screenshot({path:resolve(shots,'official-host-pelican-preview.png'),fullPage:true,animations:'disabled'})
+  page.off('console',recordCsp)
+
   // A deleted account must not leave an invalid manual target impossible to clear.
   await page.goto('http://plugin.test/?missing-target')
   await page.getByRole('button',{name:'参数配置',exact:true}).click()
@@ -506,5 +585,7 @@ try {
     '500-account batches','partial retry keeps stable request IDs','retry opens when confirmation is disabled',
     'submit all batches before dispatch','three explicit manual methods','account-local result tabs and rounds',
     'isolated static HTML CSS SVG preview','preview source is inert','preview keyboard and mobile layout',
+    'official opaque srcdoc host CSP','data-only packaged resources','nested preview has no injected bridge',
+    'CSS animation renders inside the actual host policy',
     'desktop and mobile layout'],pageErrors:errors},null,2))
 } finally {await browser.close()}

@@ -259,6 +259,7 @@ function newPlan(from?:SchedulePlan) {
     id:'',name:`定时计划 ${list.length+1}`,priority:0,
     schedule:emptySchedule()
   }
+  plan.schedule.detectionMethod ??= 'fingerprint'
   plan.id=createRequestId()
   if (from) plan.name=from.name.slice(0,59)+' 副本'
   else {

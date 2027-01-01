@@ -15,7 +15,7 @@ export function useNormalGroupList(c: NormalGroups) {
 
 export function emptySchedule(): Config['schedule'] {
   return {
-    enabled: false, detectionMethod: 'fingerprint', kind: 'interval', intervalMinutes: 1440, time: '03:00',
+    enabled: false, kind: 'interval', intervalMinutes: 1440, time: '03:00',
     timezone: 'UTC', scope: 'filter', accountIds: [],
     filter: { plan: '', plans: [], group: '', groups: [], status: '', keyword: '' },
   }

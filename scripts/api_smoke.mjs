@@ -1,6 +1,7 @@
 // Node 24 直接运行 TypeScript，验证页面实际使用的请求和分页合并逻辑。
 import assert from 'node:assert/strict'
 import { request, api, HostTimeout } from '../frontend/src/api.ts'
+import { emptySchedule, normalizeSchedules } from '../frontend/src/schedules.ts'
 
 const calls = []
 const response = (value, status = 200) => ({ status, body: new TextEncoder().encode(JSON.stringify(value)).buffer })
@@ -104,3 +105,26 @@ for(const method of ['fingerprint','candy','pelican']){
   assert.equal(calls.length,1)
 }
 console.log('Manual methods: explicit method and stable request IDs are preserved.')
+
+const emptyPlans={schedule:emptySchedule(),schedules:[]}
+for(let save=0;save<3;save++){
+  normalizeSchedules(emptyPlans)
+  assert.deepEqual(emptyPlans.schedules,[])
+  assert.equal(Object.hasOwn(emptyPlans.schedule,'detectionMethod'),false)
+}
+install(input=>{
+  const {config,revision}=JSON.parse(input.body)
+  assert.equal(input.path,'api/config')
+  assert.deepEqual(config,{schedule:emptySchedule(),schedules:[]})
+  assert.equal(Object.hasOwn(config.schedule,'detectionMethod'),false)
+  return response({config,revision:revision+1})
+})
+assert.deepEqual((await api.save(emptyPlans,4)).config,emptyPlans)
+const selectedPlans={schedule:emptySchedule(),schedules:[
+  {id:'fingerprint',name:'默认方法',priority:0,schedule:emptySchedule()},
+  {id:'candy',name:'糖果方法',priority:0,schedule:{...emptySchedule(),detectionMethod:'candy'}},
+]}
+normalizeSchedules(selectedPlans)
+assert.deepEqual(selectedPlans.schedules.map(plan=>plan.schedule.detectionMethod),['fingerprint','candy'])
+assert.equal(Object.hasOwn(selectedPlans.schedule,'detectionMethod'),false)
+console.log('Schedule normalization: empty legacy slot stays empty, real plans retain explicit methods.')

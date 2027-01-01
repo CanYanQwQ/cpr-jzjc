@@ -2091,8 +2091,13 @@ mod tests {
     fn text_probes_cannot_enter_legacy_combined_or_confirmation_workflows() {
         let models = vec!["gpt-5.6-luna".to_string()];
         for method in [DetectionMethod::Candy, DetectionMethod::Pelican] {
-            let mut config = Config::default();
-            config.detection_methods = vec![DetectionMethod::Fingerprint, method];
+            let mut config = Config {
+                detection: DetectionConfig {
+                    detection_methods: vec![DetectionMethod::Fingerprint, method],
+                    ..DetectionConfig::default()
+                },
+                ..Config::default()
+            };
             assert!(
                 config
                     .validate(&models)

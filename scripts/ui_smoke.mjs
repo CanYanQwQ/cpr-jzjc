@@ -34,6 +34,7 @@ try {
     await reportDialog.waitFor({state:'hidden'})
   }
   await page.addInitScript(f=>{
+    if(location.href==='about:srcdoc')return
     f.revision=1
     if(location.search==='?migration')Object.assign(f.bootstrap.config,{reviewScheduleActions:true,autoMoveGroup:false})
     if(location.search==='?original') {
