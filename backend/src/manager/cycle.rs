@@ -114,12 +114,7 @@ pub(super) fn manual_job_id(request: &str, account_id: &str) -> String {
     )
 }
 
-fn next_check(
-    cycle: &CycleJob,
-    finished_at: Option<u64>,
-    interval_minutes: u32,
-    time: u64,
-) -> u64 {
+fn next_check(cycle: &CycleJob, finished_at: Option<u64>, interval_minutes: u32, time: u64) -> u64 {
     let from = time.max(finished_at.unwrap_or_default());
     let from = if cycle.manual_request.is_some() {
         from
@@ -307,12 +302,9 @@ impl Manager {
         for account_id in requested {
             let job_id = manual_job_id(&request, account_id);
             if self.control.job_ids.contains(&job_id)
-                || self
-                    .cycle_store
-                    .get(account_id)
-                    .is_some_and(|record| {
-                        record.last_settled_job_id.as_deref() == Some(job_id.as_str())
-                    })
+                || self.cycle_store.get(account_id).is_some_and(|record| {
+                    record.last_settled_job_id.as_deref() == Some(job_id.as_str())
+                })
             {
                 submitted.push(job_id);
             } else {
@@ -446,8 +438,7 @@ impl Manager {
             return Ok(());
         }
         self.discover_cycle_accounts(host, &rows).await?;
-        self.enqueue_cycle(host, &rows, self.deadline)
-            .await?;
+        self.enqueue_cycle(host, &rows, self.deadline).await?;
         Ok(())
     }
 
@@ -761,9 +752,18 @@ mod tests {
 
     #[test]
     fn manual_request_identity_is_stable_and_separate_for_each_operation() {
-        assert_eq!(manual_job_id("request-one", "a"), manual_job_id("request-one", "a"));
-        assert_ne!(manual_job_id("request-one", "a"), manual_job_id("request-two", "a"));
-        assert_ne!(manual_job_id("request-one", "a"), manual_job_id("request-one", "b"));
+        assert_eq!(
+            manual_job_id("request-one", "a"),
+            manual_job_id("request-one", "a")
+        );
+        assert_ne!(
+            manual_job_id("request-one", "a"),
+            manual_job_id("request-two", "a")
+        );
+        assert_ne!(
+            manual_job_id("request-one", "a"),
+            manual_job_id("request-one", "b")
+        );
     }
 
     #[test]
@@ -771,7 +771,8 @@ mod tests {
         let mut cycle: CycleJob = serde_json::from_value(json!({
             "dueAt":10_000_000,"normalGroups":[],"degradedGroupId":"g",
             "normalIntervalMinutes":30,"degradedIntervalMinutes":2880,"expectedGroups":[]
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(cycle.manual_request.is_none());
         assert_eq!(next_check(&cycle, Some(2000), 30, 3000), 11_800_000);
         cycle.manual_request = Some("request".into());
@@ -785,7 +786,8 @@ mod tests {
         let record: CycleAccount = serde_json::from_value(json!({
             "lastVerdict":"healthy","admittedAt":1000,"nextCheckAt":2000,
             "lastResultAt":1000,"jobId":null,"error":null
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(record.last_settled_job_id.is_none());
     }
 }
