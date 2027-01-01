@@ -338,8 +338,7 @@ impl Manager {
         }
         for i in 0..self.jobs.len() {
             if self.jobs[i].0.status == "interrupted"
-                || self.jobs[i].0.status == "cancelled"
-                    && self.jobs[i].0.config.uses_audio()
+                || self.jobs[i].0.status == "cancelled" && self.jobs[i].0.config.uses_audio()
                 || self.jobs[i].0.disable_state == "cancelled"
                 || self.jobs[i].0.group_state == "cancelled"
                 || self.jobs[i].0.disable_state == "failed"
