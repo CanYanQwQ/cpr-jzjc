@@ -404,9 +404,7 @@ impl Manager {
                 self.settle_removed_cycle_job(host, index).await?;
             }
             let mut record = self.cycle_store.get(&id).unwrap().clone();
-            if record.paused_reason.as_deref() != Some(REMOVED_ACCOUNT)
-                || record.job_id.is_some()
-            {
+            if record.paused_reason.as_deref() != Some(REMOVED_ACCOUNT) || record.job_id.is_some() {
                 record.job_id = None;
                 record.paused_reason = Some(REMOVED_ACCOUNT.into());
                 record.error = None;
