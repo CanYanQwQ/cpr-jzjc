@@ -139,7 +139,7 @@ impl Manager {
         }).collect();
         json!({
             "enabled":enabled,"firstEnabledAt":self.control.cycle_started_at,
-            "error":null,"accounts":accounts
+            "error":self.cycle_error,"accounts":accounts
         })
     }
 
@@ -290,7 +290,16 @@ impl Manager {
         if !self.cycle_enabled() {
             return Ok(());
         }
-        let rows = host::accounts(host).await?;
+        let rows = match host::accounts(host).await {
+            Ok(rows) => {
+                self.cycle_error = None;
+                rows
+            }
+            Err(error) => {
+                self.cycle_error = Some(format!("自动循环读取CPR账号失败：{}", error.message));
+                return Ok(());
+            }
+        };
         self.discover_cycle_accounts(host, &rows).await?;
         self.enqueue_cycle(host, &rows, None, None, self.deadline).await?;
         Ok(())

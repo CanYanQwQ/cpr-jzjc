@@ -143,6 +143,7 @@ pub struct Manager {
     /// Host instance ID, used to ignore this plugin's own probe failures.
     pub instance_id: String,
     cycle_store: cycle::CycleStore,
+    cycle_error: Option<String>,
 }
 impl Manager {
     pub fn new(progress: Arc<Progress>) -> Self {
@@ -162,6 +163,7 @@ impl Manager {
             last_job_source: None,
             instance_id: String::new(),
             cycle_store: Default::default(),
+            cycle_error: None,
         }
     }
     /// Shared with the RPC layer so an interrupted maintenance callback can
@@ -989,12 +991,13 @@ impl Manager {
         if self
             .jobs
             .iter()
-            .any(|(j, _)| j.active() || j.actions_pending())
+            .any(|(j, _)| j.active() || j.actions_pending() || j.cycle_unsettled())
         {
             return Err(fault("请等待所有任务和账户操作完成"));
         }
         let legacy = banks::legacy();
         let mut compatible = self.control.config.clone();
+        compatible.cycle = None;
         compatible.schedules.clear();
         compatible.review_schedule_actions = false;
         compatible.review_test_group = false;
@@ -1207,7 +1210,7 @@ impl Manager {
         let processing: BTreeSet<_> = self
             .jobs
             .iter()
-            .filter(|(j, _)| j.active() || j.actions_pending())
+            .filter(|(j, _)| j.active() || j.actions_pending() || j.cycle_unsettled())
             .map(|(j, _)| j.account_id.as_str())
             .collect();
         let eligible: Vec<_> = host::accounts(host)

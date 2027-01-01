@@ -424,11 +424,15 @@ class Integration(unittest.TestCase):
         old.close()
         state=copy.deepcopy(old.state)
         found=set()
+        used_due={record['value']['cycle']['dueAt'] for (namespace,_),record in state.items()
+                  if namespace=='jobs' and record['value'].get('cycle')}
+        due_at=int(time.time()*1000)-1
+        while due_at in used_due:due_at-=1
         for (namespace,_),record in state.items():
             if namespace=='cycle':
                 for account_id,row in record['value'].items():
                     if account_id in due:
-                        row['nextCheckAt']=1
+                        row['nextCheckAt']=due_at
                         found.add(account_id)
         self.assertEqual(found,set(due))
         if edit:edit(state)
@@ -655,6 +659,31 @@ class Integration(unittest.TestCase):
         b=self.host.request('api/bootstrap')
         self.host.request('api/config',dict(config=cfg,revision=b['configRevision']),ok=False)
         self.assertFalse(self.host.executions or self.host.updates)
+
+    def test_cycle_status_during_probe_does_not_wait_for_queue_or_mutate_groups(self):
+        self.cycle_config()
+        self.cycle_restart(['acct-test'])
+        checked=[]
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.stream_read' and not checked:
+                checked.append(True)
+                before=copy.deepcopy(self.host.state)
+                start=time.monotonic()
+                status=self.host.request('api/cycle')
+                self.assertLess(time.monotonic()-start,3)
+                row=next(a for a in status['accounts'] if a['accountId']=='acct-test')
+                self.assertEqual(row['state'],'running')
+                self.assertIsNotNone(row['jobId'])
+                self.assertEqual(self.host.state,before)
+                self.assertEqual(len(self.host.executions),1)
+                self.assertFalse(self.host.updates)
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.tick(2)
+        self.assertEqual(checked,[True])
+        self.assertEqual(len(self.host.executions),1)
+        self.assertEqual(self.host.memberships,['group-fallback'])
 
     def test_directory_pages_snapshot_and_live_duty(self):
         self.config()

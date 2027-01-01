@@ -135,6 +135,11 @@ async fn handle(
 ) -> Result<Value, PluginFault> {
     let h = &call.host;
     let route = (call.request.method.as_str(), call.request.path.as_str());
+    if route == ("GET", "api/cycle") {
+        let mut manager = runtime.state.lock().await;
+        manager.load(h).await?;
+        return Ok(manager.cycle_status());
+    }
     if route == ("GET", "api/accounts") && !query(&call.request, "limit").is_empty() {
         let param = |key| query(&call.request, key);
         return runtime
@@ -241,7 +246,6 @@ async fn handle_locked(
         return Err(host::fault("自动循环已接管检测和归组，请在自动循环设置中操作"));
     }
     match (call.request.method.as_str(), call.request.path.as_str()) {
-        ("GET", "api/cycle") => Ok(m.cycle_status()),
         ("POST", "api/passive/reset") => {
             let account = body["accountId"]
                 .as_str()

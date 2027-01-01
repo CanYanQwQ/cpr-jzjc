@@ -77,9 +77,20 @@ jobs:
         id: rust-format
         run: |
           mkdir -p .cache
-          cargo fmt --manifest-path backend/Cargo.toml
-          git diff -- backend > .cache/rust-format.patch
-          test ! -s .cache/rust-format.patch
+          python3 - <<'PY'
+          import difflib, subprocess
+          from pathlib import Path
+          paths = [*Path('backend/src').rglob('*.rs'), *Path('backend/tests').rglob('*.rs')]
+          originals = {path: path.read_text() for path in paths}
+          subprocess.run(['cargo', 'fmt', '--manifest-path', 'backend/Cargo.toml'], check=True)
+          patch = ''.join(''.join(difflib.unified_diff(
+              before.splitlines(keepends=True), path.read_text().splitlines(keepends=True),
+              fromfile='a/' + path.as_posix(), tofile='b/' + path.as_posix(),
+          )) for path, before in originals.items())
+          Path('.cache/rust-format.patch').write_text(patch)
+          if patch:
+              raise SystemExit('Apply the uploaded Rust formatting patch, then rerun')
+          PY
       - name: Upload Rust formatting patch
         if: failure() && steps.rust-format.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

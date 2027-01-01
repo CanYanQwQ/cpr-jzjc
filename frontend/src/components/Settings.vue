@@ -128,7 +128,15 @@ const cycleAccountOptions = computed(() => {
   const rows = cycleAccounts.value.filter(a => !search || `${a.name} ${a.email || ''} ${a.id}`.toLowerCase().includes(search)).slice(0, 200)
   const selected = cycleAccounts.value.find(a => a.id === cycleAccountId.value)
   if (selected && !rows.some(a => a.id === selected.id)) rows.unshift(selected)
-  return rows.map(a => ({ value: a.id, label: `${a.email || a.name} · ${a.id}` }))
+  const options = rows.map(a => ({ value: a.id, label: `${a.email || a.name} · ${a.id}` }))
+  const visibleIds = new Set(cycleAccounts.value.map(a => a.id))
+  for (const value of Object.keys(cycle.value.accountGroups)) {
+    if (visibleIds.has(value)) continue
+    const label = `${value} · 账号暂不可见，仍可清除插件目标`
+    if (value === cycleAccountId.value) options.unshift({ value, label })
+    else if (options.length < 200 && (!search || label.toLowerCase().includes(search))) options.push({ value, label })
+  }
+  return options
 })
 const editingCycleAccount = computed(() => props.accounts.find(a => a.id === cycleAccountId.value))
 const cycleGroupSelection = computed({
@@ -626,7 +634,7 @@ function save() {
             </div>
             <div class="field span-all">
               <span class="field-label">CPR当前分组（只读）</span>
-              <strong>{{ editingCycleAccount ? (editingCycleAccount.groups.map(g=>g.name).join('、') || '未分组') : '先选择账号' }}</strong>
+              <strong>{{ editingCycleAccount ? (editingCycleAccount.groups.map(g=>g.name).join('、') || '未分组') : cycleAccountId ? '暂不可读取' : '先选择账号' }}</strong>
             </div>
             <div class="field span-all">
               <span class="field-label">插件正常目标组（手动，可多选）</span>
