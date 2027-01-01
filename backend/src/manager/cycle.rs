@@ -19,6 +19,8 @@ pub(super) struct CycleAccount {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     paused_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_settled_job_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -103,6 +105,28 @@ fn first_due(
         admitted_at
     };
     Some(from.saturating_add(u64::from(delay_minutes) * 60_000))
+}
+
+pub(super) fn manual_job_id(request: &str, account_id: &str) -> String {
+    format!(
+        "j-{}",
+        &banks::hash(format!("cycle-manual:{request}:{account_id}").as_bytes())[..32]
+    )
+}
+
+fn next_check(
+    cycle: &CycleJob,
+    finished_at: Option<u64>,
+    interval_minutes: u32,
+    time: u64,
+) -> u64 {
+    let from = time.max(finished_at.unwrap_or_default());
+    let from = if cycle.manual_request.is_some() {
+        from
+    } else {
+        from.max(cycle.due_at)
+    };
+    from.saturating_add(u64::from(interval_minutes) * 60_000)
 }
 
 impl Manager {
@@ -258,6 +282,7 @@ impl Manager {
                         .is_none()
                         .then(|| "CPR账号添加时间缺失或格式无效，等待重新读取".into()),
                     paused_reason,
+                    last_settled_job_id: None,
                 },
             );
         }
@@ -273,22 +298,84 @@ impl Manager {
         &mut self,
         host: &HostClient,
         requested: &[String],
-        busy: Option<&BTreeSet<String>>,
+        request: &str,
+        busy: &BTreeSet<String>,
     ) -> Result<Vec<String>, PluginFault> {
-        let rows = host::accounts(host).await?;
-        if self.control.cycle_initialized_at.is_none() {
-            return Ok(vec![]);
+        let request = banks::hash(request.as_bytes());
+        let mut submitted = Vec::new();
+        let mut incoming = Vec::new();
+        for account_id in requested {
+            let job_id = manual_job_id(&request, account_id);
+            if self.control.job_ids.contains(&job_id)
+                || self
+                    .cycle_store
+                    .get(account_id)
+                    .is_some_and(|record| {
+                        record.last_settled_job_id.as_deref() == Some(job_id.as_str())
+                    })
+            {
+                submitted.push(job_id);
+            } else {
+                incoming.push(account_id);
+            }
         }
-        self.enqueue_cycle(host, &rows, Some(requested), busy, None)
-            .await
+        if incoming.is_empty() {
+            return Ok(submitted);
+        }
+        let rows = host::accounts(host).await?;
+        self.discover_cycle_accounts(host, &rows).await?;
+        let config = self.control.config.cycle.as_ref().unwrap();
+        let ids: Vec<_> = incoming
+            .into_iter()
+            .filter_map(|id| {
+                let account = rows.iter().find(|account| &account.id == id)?;
+                (config.includes(account)
+                    && account.enabled
+                    && !account.schedule_blocked()
+                    && !matches!(account.status.as_str(), "quota_paused" | "disabled")
+                    && !self.account_busy(id)
+                    && !busy.contains(id.as_str())
+                    && self
+                        .cycle_store
+                        .get(id)
+                        .is_some_and(|record| record.job_id.is_none()))
+                .then_some(id.clone())
+            })
+            .collect();
+        if ids.is_empty() {
+            return Ok(submitted);
+        }
+        let jobs = self
+            .submit_from(host, ids, &request, Trigger::CycleManual(&request), &rows)
+            .await?;
+        for job_id in &jobs {
+            let account_id = self
+                .jobs
+                .iter()
+                .find(|(job, _)| &job.id == job_id)
+                .unwrap()
+                .0
+                .account_id
+                .clone();
+            let mut record = self.cycle_store.get(&account_id).unwrap().clone();
+            record.job_id = Some(job_id.clone());
+            record.error = None;
+            self.cycle_store.put(account_id, record);
+        }
+        self.save_cycle(host).await?;
+        submitted.extend(jobs);
+        let submitted: BTreeSet<_> = submitted.into_iter().collect();
+        Ok(requested
+            .iter()
+            .map(|account_id| manual_job_id(&request, account_id))
+            .filter(|job_id| submitted.contains(job_id))
+            .collect())
     }
 
     async fn enqueue_cycle(
         &mut self,
         host: &HostClient,
         rows: &[Account],
-        requested: Option<&[String]>,
-        busy: Option<&BTreeSet<String>>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<Vec<String>, PluginFault> {
         let Some(config) = self
@@ -307,14 +394,12 @@ impl Manager {
                 let record = self.cycle_store.get(&account.id)?;
                 let due = record.next_check_at?;
                 (config.includes(account)
-                    && requested.is_none_or(|ids| ids.contains(&account.id))
                     && due <= time
                     && record.job_id.is_none()
                     && account.enabled
                     && !account.schedule_blocked()
                     && !matches!(account.status.as_str(), "quota_paused" | "disabled")
-                    && !self.account_busy(&account.id)
-                    && busy.is_none_or(|ids| !ids.contains(&account.id)))
+                    && !self.account_busy(&account.id))
                 .then_some((due, account.id.clone()))
             })
             .collect();
@@ -361,7 +446,7 @@ impl Manager {
             return Ok(());
         }
         self.discover_cycle_accounts(host, &rows).await?;
-        self.enqueue_cycle(host, &rows, None, None, self.deadline)
+        self.enqueue_cycle(host, &rows, self.deadline)
             .await?;
         Ok(())
     }
@@ -424,6 +509,7 @@ impl Manager {
         let mut record = self.cycle_store.get(&job.account_id).unwrap().clone();
         if record.job_id.is_none() || record.job_id.as_deref() == Some(job.id.as_str()) {
             record.job_id = None;
+            record.last_settled_job_id = Some(job.id.clone());
             record.paused_reason = Some(REMOVED_ACCOUNT.into());
             record.error = None;
             self.cycle_store.put(job.account_id.clone(), record);
@@ -454,13 +540,20 @@ impl Manager {
                 .get(&job.account_id)
                 .cloned()
                 .ok_or_else(|| fault("自动循环任务缺少账号时钟，请保留报告并核对状态"))?;
+            if record.last_settled_job_id.as_deref() == Some(job.id.as_str()) {
+                self.jobs[index].0.cycle.as_mut().unwrap().settled = true;
+                self.save_job(host, index).await?;
+                continue;
+            }
             if job.status == "cancelled" && job.group_state == "cancelled" {
                 self.settle_removed_cycle_job(host, index).await?;
                 continue;
             }
             if record.job_id.as_deref() != Some(job.id.as_str()) {
                 // A changed due timestamp is the durable receipt for this completed round.
-                if record.next_check_at != Some(job.cycle.as_ref().unwrap().due_at) {
+                if job.cycle.as_ref().unwrap().manual_request.is_none()
+                    && record.next_check_at != Some(job.cycle.as_ref().unwrap().due_at)
+                {
                     self.jobs[index].0.cycle.as_mut().unwrap().settled = true;
                     self.save_job(host, index).await?;
                     continue;
@@ -482,11 +575,14 @@ impl Manager {
                 } else {
                     job.cycle.as_ref().unwrap().normal_interval_minutes
                 };
-                let from = now()
-                    .max(job.finished_at.unwrap_or_default())
-                    .max(job.cycle.as_ref().unwrap().due_at);
-                record.next_check_at = Some(from.saturating_add(u64::from(interval) * 60_000));
+                record.next_check_at = Some(next_check(
+                    job.cycle.as_ref().unwrap(),
+                    job.finished_at,
+                    interval,
+                    now(),
+                ));
                 record.job_id = None;
+                record.last_settled_job_id = Some(job.id.clone());
                 record.error = Some(job.message.clone());
                 self.cycle_store.put(job.account_id.clone(), record);
                 self.save_cycle(host).await?;
@@ -609,11 +705,9 @@ impl Manager {
             } else {
                 cycle.normal_interval_minutes
             };
-            let from = now()
-                .max(job.finished_at.unwrap_or_default())
-                .max(cycle.due_at);
-            record.next_check_at = Some(from.saturating_add(u64::from(interval) * 60_000));
+            record.next_check_at = Some(next_check(cycle, job.finished_at, interval, now()));
             record.job_id = None;
+            record.last_settled_job_id = Some(job.id.clone());
             record.error = None;
             self.cycle_store.put(job.account_id.clone(), record);
             self.save_cycle(host).await?;
@@ -645,7 +739,8 @@ impl Manager {
 
 #[cfg(test)]
 mod tests {
-    use super::first_due;
+    use super::{CycleAccount, CycleJob, first_due, manual_job_id, next_check};
+    use serde_json::json;
 
     #[test]
     fn first_check_uses_enable_time_for_existing_and_added_time_for_new_accounts() {
@@ -662,5 +757,35 @@ mod tests {
             Some(1_820_000)
         );
         assert_eq!(first_due(None, 10_000, 20_000, true, 30), None);
+    }
+
+    #[test]
+    fn manual_request_identity_is_stable_and_separate_for_each_operation() {
+        assert_eq!(manual_job_id("request-one", "a"), manual_job_id("request-one", "a"));
+        assert_ne!(manual_job_id("request-one", "a"), manual_job_id("request-two", "a"));
+        assert_ne!(manual_job_id("request-one", "a"), manual_job_id("request-one", "b"));
+    }
+
+    #[test]
+    fn manual_completion_uses_completion_time_instead_of_future_due() {
+        let mut cycle: CycleJob = serde_json::from_value(json!({
+            "dueAt":10_000_000,"normalGroups":[],"degradedGroupId":"g",
+            "normalIntervalMinutes":30,"degradedIntervalMinutes":2880,"expectedGroups":[]
+        })).unwrap();
+        assert!(cycle.manual_request.is_none());
+        assert_eq!(next_check(&cycle, Some(2000), 30, 3000), 11_800_000);
+        cycle.manual_request = Some("request".into());
+        assert_eq!(next_check(&cycle, Some(2000), 30, 3000), 1_803_000);
+        assert_eq!(next_check(&cycle, Some(2000), 2880, 3000), 172_803_000);
+        assert_eq!(next_check(&cycle, Some(4000), 30, 3000), 1_804_000);
+    }
+
+    #[test]
+    fn earlier_cycle_records_have_no_settlement_receipt() {
+        let record: CycleAccount = serde_json::from_value(json!({
+            "lastVerdict":"healthy","admittedAt":1000,"nextCheckAt":2000,
+            "lastResultAt":1000,"jobId":null,"error":null
+        })).unwrap();
+        assert!(record.last_settled_job_id.is_none());
     }
 }

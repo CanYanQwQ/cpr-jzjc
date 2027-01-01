@@ -1155,6 +1155,8 @@ pub struct Job {
 #[serde(rename_all = "camelCase")]
 pub struct CycleJob {
     pub due_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_request: Option<String>,
     pub normal_groups: Vec<String>,
     pub degraded_group_id: String,
     pub normal_interval_minutes: u32,

@@ -41,7 +41,7 @@ Rust 与前端依赖分别由 `backend/Cargo.lock` 和 `frontend/pnpm-lock.yaml`
 
 ## 自动构建与发布
 
-本分支 v1.0.2 新增逐账号自动循环。循环使用已有指纹引擎和任务队列，单独持久保存账号时钟和待处理动作，旧计划在循环开启时停止自动调度。
+本分支 v1.0.3 支持随时手动和一键检测，完成后重算逐账号周期。v1.0.2 引入的循环继续使用已有指纹引擎和任务队列，独立持久保存账号时钟和待处理动作，旧计划在循环开启时停止自动调度。
 
 本分支适配 CPR 3.71.0。SDK 与官方打包器固定到该版本的提交 `8f13e01dc723aa819475e921c8bc2655e00089af`，清单范围为 `=3.71.0`。依据为官方[清单文档](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/crates/gateway-plugin/sdk/docs/manifest.md)、[宿主合同](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/crates/gateway-plugin/runtime/plugin-host-compatibility.json)及[打包文档](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/apps/plugin-cli/README.md)。
 
@@ -183,6 +183,12 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 
 首次成功启用的时间保存在 `control/main.cycleStartedAt`，与开启配置同一次 CAS 写入。账号记录按稳定散列写入独立 `cycle` 命名空间的 64 个 `accounts-*` 分片，每片使用宿主返回的精确版本更新。历史回收不得移除仍未完成循环状态结算的任务。运行状态不包含账号凭据，配置导出不导出循环时钟。
 
+1.0.3 的手动提交与自动到期排队分开判断时间资格，仍共用队列、指纹快照和归组操作。手动允许首次维护前或新账号尚未被发现时初始化必要时钟，再只提交请求中的合格账号；指定范围之外、停用、休班、已有任务或归组未结算的账号继续跳过。手动不会让同次发现的其它账号提前自动检测。
+
+手动任务使用独立请求标识，快照带可选 `manualRequest`；同一请求在原任务仍保留时跨重启重放不会新建检测或重置时钟。账号分片的可选 `lastSettledJobId` 与新时间同一次版本校验写入，用于恢复结算确认丢失，旧 1.0.2 任务继续按原到期时间兼容处理。手动的下次排期基点为本轮完成及必要归组成功时间，不以尚未到期的旧自动时间推迟。报告删除或历史回收后，不将旧请求 ID 作为永久去重凭据；前端为新的操作生成新 ID。
+
+一键检测固定当前筛选的可检测账号快照，每批最多 500 个，顺序提交。每批保留自己的请求 ID，已成功批次不重发；失败时可继续剩余批次。同一账号的在途保护仍由后端最终执行。
+
 `GET api/cycle` 为只读接口，返回 `enabled`、`firstEnabledAt`、`error` 及 `accounts` 数组，支持现有管理响应分页。每个账号包含 `accountId`、`state`、`lastVerdict`、`nextCheckAt`、`lastResultAt`、`jobId` 和 `error`。前端将其与 CPR 实际账号列表按 ID 合并；周期刷新失败保留最后快照并显示错误，不将失败当作“未测”或“已到期”。
 
 账号添加时间来自 CPR 3.71.0 官方 `AccountView.addedAt`，按 RFC 3339 解析为毫秒，不能用会变动的 `updatedAt` 代替。证据见[目标版本账号视图](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/crates/gateway-api/src/admin/accounts/wire.rs)。状态版本校验和配额遵循官方[私有状态合同](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/backend/crates/gateway-plugin/sdk/docs/capabilities.md#状态日志与迁移)。
@@ -209,7 +215,7 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 | POST | `api/banks/downgrade` | `{confirm:"2.2.1", revision}` 等任务完成后清理多计划和扩展存储，为降级做准备 |
 | POST | `api/config/preview` | `{config}` 校验及补齐默认值，只预览 |
 | POST | `api/config` | `{config, revision}` 保存配置，拒绝覆盖冲突版本 |
-| POST | `api/submit` | `{accountIds, requestId}` 幂等提交 |
+| POST | `api/submit` | `{accountIds, requestId}`，每批最多 500 个；循环开启时手动可跳过倒计时，使用统一指纹参数，完成后重算该账号周期。保留任务期间幂等重放 |
 | GET | `api/jobs` / `api/report?id=...` | 任务列表及报告 |
 | GET | `api/progress?since=...&delta=1` | 无变化返回 `jobs=null`。响应带 `delta=true` 时按 ID 更新对应行。重启、增删或顺序变化时返回全量列表 |
 | POST | `api/cancel` | 可选 `{id, source}`；`source` 为 `manual`、`schedule`、`passive`、`error_code` 或 `cycle`，均省略时取消全部队列 |

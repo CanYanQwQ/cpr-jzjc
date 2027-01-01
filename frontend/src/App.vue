@@ -111,6 +111,11 @@ const historyPlans = computed(() => {
 const historySearch = ref(''), historyVerdict = ref(''), historyPage = ref(1), historySize = ref(20), historySelected = ref<string[]>([])
 const report = ref<Report>(), reportOpen = ref(false), roundIndex = ref(0), showAllModels = ref(false)
 const confirmIds = ref<string[]>([]), confirmOpen = ref(false), muteTouched = ref(false)
+const submitMode = ref<'single' | 'selected' | 'filtered'>('single')
+const submitBatches = ref<{ accountIds: string[]; requestId: string }[]>([])
+const submittedCount = ref(0), skippedCount = ref(0), submitFailed = ref(false)
+const submitScopeLabel = computed(() => submitMode.value === 'filtered' ? '当前筛选中的全部可用账号（跨页，不改变勾选）' : submitMode.value === 'selected' ? '已勾选的可用账号（包括其他页）' : '当前账号')
+const remainingSubmitCount = computed(() => submitBatches.value.reduce((total, batch) => total + batch.accountIds.length, 0))
 const deleteIds = ref<string[]>([]), deleteOpen = ref(false)
 let timer: ReturnType<typeof setTimeout> | undefined, clockTimer: ReturnType<typeof setInterval> | undefined
 let disposed = false, failures = 0, progressRevision: string | undefined
@@ -143,9 +148,11 @@ const trend = (a: Account) => accountJobs.value.get(a.id)?.filter(j=>!active(j))
 const trendTitle = (job: Job) => date(job.finishedAt || job.createdAt) + ' · ' + verdict(shownVerdict(job))
 const cycleCanDetect = (a: Account) => {
   if (!cycleEnabled.value) return true
+  const cycle = config.value!.cycle!
+  if (cycle.scope === 'ids' && !cycle.accountIds.includes(a.id)) return false
   const state = cycleOf(a)
-  return !!cycleStatus.value?.enabled && !cycleError.value && !cycleStatus.value.error && !!state && state.nextCheckAt != null && state.nextCheckAt <= clock.value
-    && ['waiting_first', 'healthy', 'degraded', 'error'].includes(state.state) && !state.jobId && !['quota_paused', 'disabled'].includes(a.status)
+  return !!cycleStatus.value?.enabled && !cycleError.value && !cycleStatus.value.error && !state?.jobId
+    && !['queued', 'running', 'moving'].includes(state?.state ?? '') && !['quota_paused', 'disabled'].includes(a.status)
 }
 const canDetect = (a: Account) => !!config.value && dutyAllowed(a) && a.enabled && a.supported && !processingAccounts.value.has(a.id) && cycleCanDetect(a)
 const filtered = computed(() => accounts.value.filter(a => {
@@ -197,6 +204,7 @@ const selectedAccounts = computed(() => {
   return accounts.value.filter(a => ids.has(a.id))
 })
 const chosen = computed(() => selectedAccounts.value.filter(canDetect))
+const oneClickAccounts = computed(() => filtered.value.filter(canDetect))
 const allPage = computed(() => pageCandidates.value.length > 0 && pageCandidates.value.every(a => selected.value.includes(a.id)))
 const activeJobs = computed(() => jobs.value.filter(j => active(j)).length)
 const manualJobs = computed(() => jobs.value.filter(j => j.source === 'manual' && active(j)).length)
@@ -591,10 +599,24 @@ async function loadConfig() {
   } catch (e) { configError.value = (e as Error).message }
   finally { configLoading.value = false }
 }
-async function openSubmit(ids:string[]) {
-  if (busy.value) return
-  if (config.value?.skipDetectConfirm) { confirmIds.value=ids; await submit(); return }
-  confirmIds.value=ids; muteTouched.value=false; confirmOpen.value=true
+async function openSubmit(ids:string[], mode:'single'|'selected'|'filtered'='single') {
+  if (busy.value || !ids.length) return
+  const currentIds = new Set(ids)
+  if (submitFailed.value && mode===submitMode.value && ids.length===confirmIds.value.length && confirmIds.value.every(id=>currentIds.has(id))) {
+    confirmOpen.value=true
+    return
+  }
+  confirmIds.value = [...ids]
+  submitMode.value = mode
+  submitBatches.value = []
+  for (let offset=0;offset<ids.length;offset+=500) {
+    submitBatches.value.push({ accountIds:ids.slice(offset,offset+500), requestId:createRequestId() })
+  }
+  submittedCount.value=skippedCount.value=0
+  submitFailed.value=false
+  muteTouched.value=false
+  if (config.value?.skipDetectConfirm) { await submit(); return }
+  confirmOpen.value=true
 }
 async function toggleConfirm() {
   await action(async () => {
@@ -604,17 +626,29 @@ async function toggleConfirm() {
 }
 async function submit() {
   await action(async () => {
-    const signature=[...confirmIds.value].sort().join(',')
-    let id=requestIds.get(signature)
-    if (!id) { id=createRequestId(); requestIds.set(signature,id) }
-    const {submitted} = await api.submit(confirmIds.value,id)
-    const skipped = confirmIds.value.length - submitted.length
-    requestIds.delete(signature)
-    if (submitted.length) { dispatchAfter=0; void dispatchQueue() }
+    while (submitBatches.value.length) {
+      const batch = submitBatches.value[0]
+      try {
+        const {submitted} = await api.submit(batch.accountIds,batch.requestId)
+        submittedCount.value+=submitted.length
+        skippedCount.value+=batch.accountIds.length-submitted.length
+      } catch (e) {
+        submitFailed.value=true
+        confirmOpen.value=true
+        if (submittedCount.value) { dispatchAfter=0; void dispatchQueue() }
+        void refreshJobs().catch(()=>{})
+        throw new Error(`已提交 ${submittedCount.value} 个，跳过 ${skippedCount.value} 个；剩余 ${remainingSubmitCount.value} 个尚未确认提交。可点击「继续提交剩余账号」使用同一请求重试。${(e as Error).message}`)
+      }
+      submitBatches.value.shift()
+      if (submitMode.value !== 'filtered') selected.value=selected.value.filter(id=>!batch.accountIds.includes(id))
+    }
+    if (submittedCount.value) { dispatchAfter=0; void dispatchQueue() }
+    submitFailed.value=false
     confirmOpen.value=false
-    selected.value=selected.value.filter(id => !confirmIds.value.includes(id))
     await refreshJobs()
-    notice.value=skipped ? `已提交 ${submitted.length} 个账户，跳过 ${skipped} 个${cycleEnabled.value ? '未到期、已有任务或暂不可检测' : '已有任务或排班不可用'}的账户。` : '检测任务已保存，已请求立即执行。'
+    notice.value=!cycleEnabled.value && !skippedCount.value && submitMode.value!=='filtered'
+      ? '检测任务已保存，已请求立即执行。'
+      : `已提交 ${submittedCount.value} 个账户${skippedCount.value ? `，跳过 ${skippedCount.value} 个已有任务或暂不可检测的账户` : ''}。${cycleEnabled.value && submittedCount.value ? '本轮检测及必要归组完成后，自动周期重新计时。' : ''}`
   }, 'submit')
 }
 async function save(c: Config) {
@@ -843,7 +877,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
         </div>
         <div v-if="cycleEnabled" class="ov-tile ov-status trigger-tile tone-success">
           <span class="ov-head"><span class="ov-icon"><Fingerprint :size="15" /></span><span class="ov-label">循环规则</span><span class="pill tone-primary">指纹检测</span></span>
-          <span class="ov-value ov-text">所有入口共用时钟</span>
+          <span class="ov-value ov-text">手动可随时检测</span>
           <span class="ov-foot">首次等待 {{ cycleInterval(config?.cycle?.initialDelayMinutes) }} · 正常 {{ cycleInterval(config?.cycle?.normalIntervalMinutes) }}</span>
           <span class="ov-foot">降智 {{ cycleInterval(config?.cycle?.degradedIntervalMinutes) }}后复测</span>
           <button type="button" class="ov-foot last-hit" @click="settingsSection='cycle';tab='settings'">查看与修改循环设置<ChevronRight :size="13" aria-hidden="true" /></button>
@@ -900,7 +934,8 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
                 @click="openMove(option.group, option.target, option.rows)">{{ option.label }}</ZButton>
             </div></Transition>
             <ZButton :disabled="busy || accountsLoading" :loading="accountsLoading" @click="loadAccounts()"><template #icon><RefreshCw :size="15" /></template>刷新账户</ZButton>
-            <ZButton type="primary" :disabled="busy || !chosen.length" @click="openSubmit(chosen.map(a=>a.id))"><template #icon><Play :size="15" /></template>检测所选（{{ chosen.length }}）</ZButton>
+            <ZButton :disabled="busy || accountsLoading || !accountsReady || !oneClickAccounts.length" title="检测当前筛选中的全部可用账号，包含其他页，不改变当前勾选" @click="openSubmit(oneClickAccounts.map(a=>a.id),'filtered')"><template #icon><Play :size="15" /></template>一键检测（{{ oneClickAccounts.length }}）</ZButton>
+            <ZButton type="primary" :disabled="busy || !chosen.length" @click="openSubmit(chosen.map(a=>a.id),'selected')"><template #icon><Play :size="15" /></template>检测所选（{{ chosen.length }}）</ZButton>
           </div>
         </div>
         <div class="selection-bar" :class="{ 'has-selection': selectedAccounts.length }">
@@ -978,7 +1013,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           </template>
           <template #actions="{row}">
             <div class="row-actions">
-              <ZButton size="small" :disabled="!canDetect(row) || busy" :title="cycleEnabled ? cycleError || (!cycleOf(row) ? '等待同步循环状态' : canDetect(row) ? '已到期，可提交指纹检测' : cycleOf(row)?.error || cycleWait(row)) : undefined" @click="openSubmit([row.id])">检测</ZButton>
+              <ZButton size="small" :disabled="!canDetect(row) || busy" :title="cycleEnabled ? cycleError || cycleStatus?.error || (config?.cycle?.scope==='ids' && !config.cycle.accountIds.includes(row.id) ? '未纳入自动循环' : canDetect(row) ? '立即手动指纹检测，跳过倒计时；完成归组后重算自动周期' : cycleOf(row)?.error || '已有检测或归组操作、状态待同步，或账号暂不可检测') : undefined" @click="openSubmit([row.id])">检测</ZButton>
               <ZButton v-if="manualOriginal" size="small" :disabled="!canMoveGroup(row, row.originalGroupIds)" :title="row.originalGroupIds ? '移回「' + originalName(row.originalGroupIds) + '」' : '无历史原分组信息'" @click="openMove('original', [], [row], true)">移回原分组</ZButton>
               <ZButton v-else-if="normalTargets.length" size="small" :disabled="!canMoveGroup(row, normalTargets)" :loading="pending===`move:${row.id}:normal`" :title="moveHint(row, normalTargets)" @click="moveAccountGroup(row, 'normal', normalTargets)">移回正常</ZButton>
               <ZButton v-if="degradedTargets.length" size="small" :disabled="!canMoveGroup(row, degradedTargets)" :loading="pending===`move:${row.id}:degraded`" :title="moveHint(row, degradedTargets)" @click="moveAccountGroup(row, 'degraded', degradedTargets)">移入降智</ZButton>
@@ -1106,25 +1141,29 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
         <div class="dlg-summary">
           <div class="dlg-count"><b class="tabular">{{ confirmIds.length }}</b><span>个账户</span></div>
           <dl class="dlg-facts">
+            <div><dt>检测范围</dt><dd>{{ submitScopeLabel }}</dd></div>
             <div><dt>请求模型</dt><dd class="mono">{{ cycleEnabled ? config?.requestModel : config ? checkModels(config) : '—' }}</dd></div>
+            <div v-if="cycleEnabled"><dt>推理强度</dt><dd>{{ config?.reasoningEffort || '模型默认' }}</dd></div>
             <div><dt>计量 Key</dt><dd>{{ keyName }}</dd></div>
           </dl>
         </div>
         <div v-if="confirmAccounts.length" class="dlg-accounts"><span v-for="(name,i) in confirmAccounts.slice(0,6)" :key="i" class="pill group-pill">{{ name }}</span><span v-if="confirmAccounts.length > 6" class="pill tone-neutral">另 {{ confirmAccounts.length - 6 }} 个</span></div>
         <template v-if="cycleEnabled">
-          <ul class="dlg-notes"><li>固定使用指纹检测，只提交已经到期且没有在途任务的账号。</li><li>检测期间保持 CPR 当前分组；失败或证据不足不会当作恢复。</li><li>离开页面后，CPR 服务器上的插件继续处理已保存任务。</li></ul>
+          <ul class="dlg-notes"><li>使用当前统一指纹模型和推理强度，跳过首次等待、正常间隔和降智冷却，立即排队。</li><li>已有检测、归组处理中、已停用或排班不可用的账号仍会跳过，不重复检测。</li><li>检测期间保持 CPR 当前分组；本轮检测及必要归组成功后，从完成时间重新计算自动周期。</li><li>检测请求消耗所选计量 Key 的额度；离开页面后，服务器继续处理已保存任务。</li></ul>
           <div class="notice tone-info"><Info :size="15" /><span>明确正常后，使用每个账号手动配置的全部正常目标；未设置则进入兜底组「{{ groupName(config?.cycle?.fallbackGroupId || '') }}」。确认降智后进入「{{ groupName(config?.cycle?.degradedGroupId || '') }}」，不自动停用账号。</span></div>
         </template>
         <template v-else>
-          <ul class="dlg-notes"><li>检测顺序 · {{ methodNames(config) }}</li><li v-if="config?.confirmationMethod">疑似降智时追加复检 · {{ detectionMethodLabels[config.confirmationMethod] }}</li><li>提交后立即请求执行，离开页面后后台会继续处理排队任务。</li></ul>
+          <ul class="dlg-notes"><li>检测顺序 · {{ methodNames(config) }}</li><li v-if="config?.confirmationMethod">疑似降智时追加复检 · {{ detectionMethodLabels[config.confirmationMethod] }}</li><li>提交后立即请求执行，检测请求消耗所选计量 Key 的额度；离开页面后后台继续处理已保存任务。</li></ul>
           <div v-if="config?.moveBeforeDetection" class="notice tone-warning"><TriangleAlert :size="15" /><span>检测前将移入 {{ groupName(config.pendingGroupId) }}，替换原有分组。{{ config.autoRestore ? '明确未降智后移回 ' + restoreLabel(config) + '。' : '未启用自动移回。' }}</span></div>
           <div v-if="config?.autoDisable" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后自动关闭该账户调度。</span></div>
           <div v-if="config?.autoMoveGroup" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后移入 {{ allGroups.find(g=>g.id===config?.targetGroupId)?.name || config?.targetGroupId }}，替换原有分组。</span></div>
         </template>
-        <div v-if="muteTouched" class="notice tone-info" role="status"><CircleCheck :size="15" aria-hidden="true" /><span v-if="config?.skipDetectConfirm">已设为不再弹出。如需恢复，请在「{{ cycleEnabled ? '参数配置 → 自动循环 → 高级参数' : '参数配置 → 传统检测方式 → 手动触发' }}」打开确认窗口开关。{{ cycleEnabled ? '自动循环的到期限制仍然生效。' : '' }}</span><span v-else>已恢复，检测前会继续弹出此窗口。</span></div>
+        <p v-if="confirmIds.length>500" class="help">本次按每批最多500个账号依次提交。提交完成前请保持页面打开，已保存的任务会在后台执行。</p>
+        <p v-if="submitFailed || submittedCount || skippedCount" class="notice tone-info" role="status">已提交 {{ submittedCount }} 个，跳过 {{ skippedCount }} 个；剩余 {{ remainingSubmitCount }} 个待确认。已成功的批次不会重复提交。</p>
+        <div v-if="muteTouched" class="notice tone-info" role="status"><CircleCheck :size="15" aria-hidden="true" /><span v-if="config?.skipDetectConfirm">已设为不再弹出。如需恢复，请在「{{ cycleEnabled ? '参数配置 → 自动循环 → 高级参数' : '参数配置 → 传统检测方式 → 手动触发' }}」打开确认窗口开关。{{ cycleEnabled ? '手动检测仍会跳过倒计时，在途账号仍不可重复提交。' : '' }}</span><span v-else>已恢复，检测前会继续弹出此窗口。</span></div>
         <div v-if="error" class="notice tone-danger"><CircleAlert :size="15" aria-hidden="true" /><span>{{ error }}</span></div>
       </div>
-      <template #footer><ZButton class="dlg-mute" :loading="pending==='mute-confirm'" :disabled="busy" @click="toggleConfirm">{{ config?.skipDetectConfirm ? '恢复弹出' : '不再弹出' }}</ZButton><ZButton :disabled="busy" @click="confirmOpen=false">取消</ZButton><ZButton type="primary" :loading="pending==='submit'" :disabled="busy" @click="submit">加入检测队列</ZButton></template>
+      <template #footer><ZButton class="dlg-mute" :loading="pending==='mute-confirm'" :disabled="busy" @click="toggleConfirm">{{ config?.skipDetectConfirm ? '恢复弹出' : '不再弹出' }}</ZButton><ZButton :disabled="busy" @click="confirmOpen=false">取消</ZButton><ZButton type="primary" :loading="pending==='submit'" :disabled="busy || !remainingSubmitCount" @click="submit">{{ submitFailed || submittedCount || skippedCount ? '继续提交剩余账号' : '加入检测队列' }}</ZButton></template>
     </ViewportDialog>
 
     <ViewportDialog v-model="deleteOpen" title="删除检测历史" width="32rem" :close-on-click-modal="!busy">

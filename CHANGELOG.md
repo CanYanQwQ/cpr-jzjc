@@ -1,6 +1,6 @@
 # 更新日志
 
-本分支基于上游 v3.8.0，v1.0.2 适配 CPR 3.71.0 并新增逐账号自动循环。当前安装包见[本仓库 Releases](https://github.com/CanYanQwQ/cpr-jzjc/releases)，下方保留[上游版本记录](https://github.com/Victor-Tau/cpr-jzjc/releases)。当前用法见[使用指南](docs/usage.md)。
+本分支基于上游 v3.8.0，适配 CPR 3.71.0；v1.0.3 支持随时手动和一键检测，完成后重算逐账号自动周期。当前安装包见[本仓库 Releases](https://github.com/CanYanQwQ/cpr-jzjc/releases)，下方保留[上游版本记录](https://github.com/Victor-Tau/cpr-jzjc/releases)。当前用法见[使用指南](docs/usage.md)。
 
 ## 宿主兼容性
 
@@ -8,6 +8,7 @@
 
 | 插件版本 | CPR 宿主范围 |
 | --- | --- |
+| 1.0.3（本分支） | 仅 3.71.0 正式版（RPC v9，middleware v7） |
 | 1.0.2（本分支） | 仅 3.71.0 正式版（RPC v9，middleware v7） |
 | 3.8.0 | 3.70.0-rc.4、3.70.0、3.70.1-rc.N（RPC v9，middleware v7） |
 | 3.7.2 | >=3.70.0-rc.4、<=3.70.0（RPC v9，middleware v7） |
@@ -73,6 +74,15 @@
 | 1.3.0–1.5.0 | >=3.29.1、<3.30.0 |
 
 升级时通过宿主更新现有插件实例，可保留兼容 schema 下的配置、计划、历史与指纹库。版本中特有的数据保留变化在对应条目注明。
+
+## [1.0.3](https://github.com/CanYanQwQ/cpr-jzjc/releases/tag/v1.0.3)
+
+- 手动单号、检测所选和一键检测可跳过首次等待及正常／降智冷却，仍跳过正在处理或不可用的账号。
+- 一键检测覆盖当前筛选结果的所有可检测账号，支持跨页与顺序分批提交；已有勾选继续保留。
+- 手动检测及必要归组完成后，从完成时间重新计算该账号的正常或降智周期。失败、取消不改变已确认结论，移组失败不重复发送模型请求。
+- 沿用统一指纹模型、推理、计量 Key 与手动分组目标，升级保留配置、历史和已经安排的时钟。
+
+[详细说明](docs/releases/v1.0.3.md)
 
 ## [1.0.2](https://github.com/CanYanQwQ/cpr-jzjc/releases/tag/v1.0.2)
 

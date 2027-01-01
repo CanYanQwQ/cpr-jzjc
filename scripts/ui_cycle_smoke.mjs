@@ -41,7 +41,42 @@ try {
       f.cycle.enabled=true
       f.cycle.firstEnabledAt=Date.now()
     }
+    if(location.search.startsWith('?manual-')){
+      b.config.keyId=b.keys[0].id
+      b.config.requestModel='gpt-6.3-astra'
+      b.config.reasoningEffort='xhigh'
+      b.config.skipDetectConfirm=location.search==='?manual-bulk-first'
+      Object.assign(b.config.cycle,{enabled:true,fallbackGroupId:'group-fallback',degradedGroupId:'group-degraded'})
+      f.cycle.enabled=true
+      f.cycle.firstEnabledAt=Date.now()
+      const account=(id,email,extra={})=>({...f.accounts[0],id,name:email,email,...extra})
+      if(location.search==='?manual-filter'){
+        f.accounts=[account('other','other@example.com'),
+          ...Array.from({length:14},(_,i)=>account('team-'+i,'team-'+i+'@example.com')),
+          ...['queued','running','moving','disabled','unsupported','off-duty','quota-duty','quota-paused','outside'].map(kind=>
+            account('team-'+kind,'team-'+kind+'@example.com',{
+              ...(kind==='disabled'?{enabled:false}:{}),
+              ...(kind==='unsupported'?{provider:'anthropic',supported:false}:{}),
+              ...(kind==='off-duty'?{scheduleDuty:'offDuty'}:{}),
+              ...(kind==='quota-duty'?{scheduleDuty:'quotaReached'}:{}),
+              ...(kind==='quota-paused'?{status:'quota_paused'}:{}),
+            }))]
+        b.config.cycle.scope='ids'
+        b.config.cycle.accountIds=f.accounts.filter(a=>a.id!=='team-outside').map(a=>a.id)
+      } else {
+        f.accounts=Array.from({length:1001},(_,i)=>account('bulk-'+i,'bulk-'+i+'@example.com'))
+        f.failSubmitAt=location.search==='?manual-bulk-first'?1:2
+      }
+      f.cycle.accounts=f.accounts.filter(a=>a.id!=='team-13' && a.id!=='team-outside').map(a=>{
+        const task=['queued','running','moving'].find(state=>a.id==='team-'+state)
+        const state=task || (a.id==='team-0'?'waiting_first':a.id==='team-1'?'degraded':'healthy')
+        return {accountId:a.id,state,lastVerdict:state==='waiting_first'?'unknown':state==='degraded'?'degraded':'healthy',
+          nextCheckAt:Date.now()+(state==='degraded'?2880:30)*60000,lastResultAt:null,
+          jobId:task?'job-'+a.id:null,error:null}
+      })
+    }
     f.revision=1
+    f.submitCount=0
     window.__fixture=f
     window.__calls=[]
     document.addEventListener('DOMContentLoaded',()=>{
@@ -72,6 +107,14 @@ try {
         result={config:data.config,revision:b.configRevision}
       }
       else if(input.path==='api/config/preview')result={config:JSON.parse(input.body).config}
+      else if(input.path==='api/submit'){
+        const data=JSON.parse(input.body)
+        f.submitCount++
+        if(f.submitCount===f.failSubmitAt)return {status:503,contentType:'application/json',
+          body:new TextEncoder().encode(JSON.stringify({error:{message:'模拟批次响应失败'}})).buffer}
+        result={submitted:data.accountIds.map(id=>'manual-'+id)}
+      }
+      else if(input.path==='api/dispatch')result={ok:true}
       else throw new Error('Unexpected cycle UI request: '+input.path)
       return {status:200,contentType:'application/json',body:new TextEncoder().encode(JSON.stringify(result)).buffer}
     }}
@@ -87,7 +130,13 @@ try {
     } catch {await route.fulfill({status:404,body:''})}
   })
   const calls=()=>page.evaluate(()=>window.__calls)
+  const submissions=async()=>(await calls()).filter(c=>c.path==='api/submit').map(c=>JSON.parse(c.body))
+  const manualWrites=async()=>(await calls()).filter(c=>['api/submit','api/dispatch'].includes(c.path)).map(c=>c.path)
   const groupWrites=()=>page.evaluate(()=>window.__calls.filter(c=>/^api\/move-/.test(c.path)))
+  const button=name=>page.getByRole('button',{name,exact:true})
+  const confirm=page.getByRole('dialog',{name:'开始账户检测',exact:true})
+  const checkbox=email=>page.getByLabel('选择 '+email,{exact:true})
+  const check=async email=>checkbox(email).locator('..').click()
   const select=async(label,name)=>{
     await page.getByLabel(label,{exact:true}).click()
     await page.getByRole('option',{name,exact:true}).click()
@@ -173,7 +222,7 @@ try {
     await page.screenshot({path:resolve(shots,viewport.width===1440?'cycle-settings-desktop.png':'cycle-settings-mobile.png'),fullPage:true})
   }
 
-  // Server-supplied independent clocks drive status and disable premature manual probes.
+  // Automatic clocks remain visible while all three waiting states allow manual probes.
   await page.evaluate(()=>{
     const now=Date.now()
     window.__fixture.cycle.accounts=[
@@ -192,15 +241,126 @@ try {
   assert.match(await page.locator('.account-table').innerText(),/插件正常目标：正常目标A、正常目标B/)
   assert.match(await page.locator('.account-table').innerText(),/插件正常目标：未配置账号兜底组（使用兜底）/)
   assert.equal(await page.getByRole('button',{name:'检测',exact:true}).count(),3)
-  assert.ok((await Promise.all((await page.getByRole('button',{name:'检测',exact:true}).all()).map(button=>button.isDisabled()))).every(Boolean))
+  assert.ok((await Promise.all((await page.getByRole('button',{name:'检测',exact:true}).all()).map(button=>button.isEnabled()))).every(Boolean))
+  assert.equal(await button('一键检测（3）').isEnabled(),true)
   assert.equal((await calls()).filter(c=>c.path==='api/submit').length,0)
   for(const viewport of [{width:1440,height:1050},{width:390,height:844}]){
     await page.setViewportSize(viewport)
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1))
+    for(const name of ['刷新账户','一键检测（3）','检测所选（0）']){
+      const box=await button(name).boundingBox()
+      assert.ok(box && box.x>=0 && box.x+box.width<=viewport.width+1 && box.height>=28,
+        `manual toolbar clipped at ${viewport.width}: ${name} ${JSON.stringify(box)}`)
+    }
     await page.getByText('参数已保存。',{exact:true}).waitFor({state:'hidden'})
     await page.evaluate(()=>window.scrollTo(0,0))
     await page.screenshot({path:resolve(shots,viewport.width===1440?'cycle-accounts-desktop.png':'cycle-accounts-mobile.png'),fullPage:true})
   }
+  await page.setViewportSize({width:1440,height:1050})
+  await button('检测').nth(2).click()
+  await confirm.waitFor()
+  assert.match(await confirm.innerText(),/当前账号/)
+  assert.match(await confirm.innerText(),/跳过首次等待、正常间隔和降智冷却/)
+  await confirm.getByRole('button',{name:'加入检测队列',exact:true}).click()
+  await confirm.waitFor({state:'hidden'})
+  assert.deepEqual((await submissions()).map(s=>s.accountIds),[['acct-c']])
+  assert.deepEqual(await groupWrites(),[])
+
+  // One click spans filtered pages, ignores selection, and retains every checked account.
+  await page.goto('http://plugin.test/?manual-filter')
+  await button('一键检测（15）').waitFor()
+  for(const kind of ['queued','running','moving','disabled','unsupported','off-duty','quota-duty','quota-paused','outside']){
+    await page.getByRole('textbox',{name:'搜索账户',exact:true}).fill('team-'+kind+'@example.com')
+    await page.getByText('team-'+kind+'@example.com',{exact:true}).waitFor()
+    assert.equal(await button('检测').isDisabled(),true,kind+' must remain unavailable')
+    assert.equal(await button('一键检测（0）').isDisabled(),true,kind+' must be excluded from one click')
+  }
+  await page.getByRole('textbox',{name:'搜索账户',exact:true}).fill('')
+  await select('每页条数','10 条/页')
+  await check('other@example.com')
+  await check('team-0@example.com')
+  await button('下一页').click()
+  await check('team-12@example.com')
+  await button('检测所选（3）').waitFor()
+  await page.getByRole('textbox',{name:'搜索账户',exact:true}).fill('team-')
+  await button('一键检测（14）').click()
+  await confirm.waitFor()
+  const description=await confirm.innerText()
+  for(const text of ['检测范围','当前筛选中的全部可用账号（跨页，不改变勾选）','gpt-6.3-astra','推理强度','xhigh',
+    fixture.bootstrap.keys[0].name,'使用当前统一指纹模型和推理强度','检测请求消耗所选计量 Key 的额度',
+    '本轮检测及必要归组成功后，从完成时间重新计算自动周期'])assert.ok(description.includes(text),text)
+  assert.equal(await confirm.locator('.dlg-count b').innerText(),'14')
+  await page.screenshot({path:resolve(shots,'cycle-manual-confirmation.png'),animations:'disabled'})
+  await page.setViewportSize({width:390,height:844})
+  const mobileConfirm=await confirm.boundingBox()
+  assert.ok(mobileConfirm && mobileConfirm.x>=0 && mobileConfirm.x+mobileConfirm.width<=390
+    && mobileConfirm.y>=0 && mobileConfirm.y+mobileConfirm.height<=844,
+  `manual confirmation clipped: ${JSON.stringify(mobileConfirm)}`)
+  await page.screenshot({path:resolve(shots,'cycle-manual-confirmation-mobile.png'),animations:'disabled'})
+  await page.setViewportSize({width:1440,height:1050})
+  await confirm.getByRole('button',{name:'取消',exact:true}).click()
+  assert.deepEqual(await submissions(),[])
+  await button('一键检测（14）').click()
+  await confirm.getByRole('button',{name:'加入检测队列',exact:true}).click()
+  await confirm.waitFor({state:'hidden'})
+  assert.deepEqual((await submissions()).map(s=>s.accountIds),[Array.from({length:14},(_,i)=>'team-'+i)])
+  await page.getByText('已选 3 个 · 匹配 23 个',{exact:false}).waitFor()
+  assert.equal(await checkbox('team-0@example.com').isChecked(),true)
+  await button('下一页').click()
+  assert.equal(await checkbox('team-12@example.com').isChecked(),true)
+  await page.getByRole('textbox',{name:'搜索账户',exact:true}).fill('')
+  assert.equal(await checkbox('other@example.com').isChecked(),true)
+  await button('检测所选（3）').click()
+  await confirm.getByText('已勾选的可用账号（包括其他页）',{exact:true}).waitFor()
+  await confirm.getByRole('button',{name:'加入检测队列',exact:true}).click()
+  await confirm.waitFor({state:'hidden'})
+  assert.deepEqual((await submissions()).map(s=>s.accountIds),[
+    Array.from({length:14},(_,i)=>'team-'+i),['other','team-0','team-12'],
+  ])
+  await page.getByText('已选 0 个 · 匹配 24 个',{exact:false}).waitFor()
+  assert.deepEqual(await groupWrites(),[])
+
+  // A failed later batch keeps its ID and remaining batches through closing/reopening.
+  await page.goto('http://plugin.test/?manual-bulk')
+  await button('一键检测（1001）').click()
+  await confirm.getByText('本次按每批最多500个账号依次提交。提交完成前请保持页面打开，已保存的任务会在后台执行。',{exact:true}).waitFor()
+  await confirm.getByRole('button',{name:'加入检测队列',exact:true}).click()
+  await confirm.getByRole('button',{name:'继续提交剩余账号',exact:true}).waitFor()
+  await confirm.getByText('已提交 500 个，跳过 0 个；剩余 501 个待确认。已成功的批次不会重复提交。',{exact:true}).waitFor()
+  const failedBatches=await submissions()
+  assert.deepEqual(failedBatches.map(s=>s.accountIds.length),[500,500])
+  assert.notEqual(failedBatches[0].requestId,failedBatches[1].requestId)
+  assert.deepEqual(await manualWrites(),['api/submit','api/submit','api/dispatch'])
+  await confirm.getByRole('button',{name:'取消',exact:true}).click()
+  await button('一键检测（1001）').click()
+  await confirm.getByRole('button',{name:'继续提交剩余账号',exact:true}).click()
+  await confirm.waitFor({state:'hidden'})
+  const retriedBatches=await submissions()
+  assert.deepEqual(retriedBatches.map(s=>s.accountIds.length),[500,500,500,1])
+  assert.deepEqual(retriedBatches[2],failedBatches[1])
+  assert.ok(retriedBatches.every(s=>typeof s.requestId==='string' && s.requestId.length>0))
+  assert.equal(new Set(retriedBatches.map(s=>s.requestId)).size,3)
+  assert.deepEqual([retriedBatches[0],...retriedBatches.slice(2)].flatMap(s=>s.accountIds),
+    Array.from({length:1001},(_,i)=>'bulk-'+i))
+  assert.deepEqual(await manualWrites(),['api/submit','api/submit','api/dispatch','api/submit','api/submit','api/dispatch'])
+  assert.deepEqual(await groupWrites(),[])
+
+  // Even with confirmations disabled, first-batch failure opens a resumable dialog.
+  await page.goto('http://plugin.test/?manual-bulk-first')
+  await button('一键检测（1001）').click()
+  await confirm.getByRole('button',{name:'继续提交剩余账号',exact:true}).waitFor()
+  await confirm.getByText('已提交 0 个，跳过 0 个；剩余 1001 个待确认。已成功的批次不会重复提交。',{exact:true}).waitFor()
+  const firstFailure=(await submissions())[0]
+  assert.deepEqual(await manualWrites(),['api/submit'])
+  await confirm.getByRole('button',{name:'继续提交剩余账号',exact:true}).click()
+  await confirm.waitFor({state:'hidden'})
+  const firstRetry=await submissions()
+  assert.deepEqual(firstRetry.map(s=>s.accountIds.length),[500,500,500,1])
+  assert.deepEqual(firstRetry[1],firstFailure)
+  assert.equal(new Set(firstRetry.slice(1).map(s=>s.requestId)).size,3)
+  assert.deepEqual(firstRetry.slice(1).flatMap(s=>s.accountIds),Array.from({length:1001},(_,i)=>'bulk-'+i))
+  assert.deepEqual(await manualWrites(),['api/submit','api/submit','api/submit','api/submit','api/dispatch'])
+
   // A deleted account must not leave an invalid manual target impossible to clear.
   await page.goto('http://plugin.test/?missing-target')
   await page.getByRole('button',{name:'参数配置',exact:true}).click()
@@ -214,6 +374,9 @@ try {
   assert.deepEqual(errors,[])
   console.log(JSON.stringify({ui:'cycle passed',checks:['new-user setup','custom minute/hour/day intervals',
     'CPR current groups versus manual plugin targets','multiple targets and fallback','save never moves accounts',
-    'read-only status','independent clocks survive configuration saves','cooling disables manual probes',
+    'read-only status','independent clocks survive configuration saves','manual bypasses all waiting states',
+    'manual keeps live eligibility','one click filters across pages and preserves selection','selected remains separate',
+    '500-account batches','partial retry keeps stable request IDs','retry opens when confirmation is disabled',
+    'submit all batches before dispatch',
     'desktop and mobile layout'],pageErrors:errors},null,2))
 } finally {await browser.close()}

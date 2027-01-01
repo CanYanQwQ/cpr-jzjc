@@ -539,7 +539,7 @@ function save() {
         <ZSwitch v-model="cycle.enabled" label="开启逐账号自动循环" />
       </div>
       <div class="notice tone-info block">
-        <Info :size="15" /><span>每个账号独立计时，分组不会同步倒计时。检测期间不移组；结果明确后再归组。开启并保存后，手动、被动、日志和旧定时入口都不能绕过到期时间。</span>
+        <Info :size="15" /><span>自动检测按每个账号独立计时，分组不会同步倒计时。手动单号、检测所选和一键检测可随时跳过倒计时；已有检测或归组操作时仍会跳过。检测期间不移组，结果明确后再归组。</span>
       </div>
       <div v-if="cycleStatus?.error" class="notice tone-warning block" role="status"><CircleAlert :size="15" /><span>{{ cycleStatus.error }}</span></div>
 
@@ -600,7 +600,7 @@ function save() {
           </div>
         </div>
         <p class="help cycle-timing">首次启用时间：{{ date(cycleStatus?.firstEnabledAt) }}。首次启用前已有账号从此时等待；之后新增账号按 CPR 添加时间等待。发现时已经到期则排队一轮。</p>
-        <p class="help">修改周期不会重置已经排好的时间：首次等待用于新纳入的账号，新间隔从后续轮次开始使用。重启、关闭再开启和删除历史都保留倒计时。</p>
+        <p class="help">修改周期不会重置已经排好的时间：首次等待用于新纳入的账号，新间隔从后续轮次开始使用。重启、关闭再开启和删除历史都保留倒计时。手动检测会跳过等待，本轮检测及必要归组完成后重新计算自动周期。</p>
       </div>
 
       <div class="cycle-step">
@@ -656,7 +656,7 @@ function save() {
         <p class="help">需要调整指纹判定阈值、挑战数、失败重试、超时或并发时再进入。循环始终使用指纹检测，且不自动停用 CPR 账号。</p>
         <div class="field">
           <ZSwitch v-model="confirmBeforeDetect" label="手动点击检测时显示确认窗口" />
-          <span class="help">只影响页面确认提示，不会跳过账号的检测间隔或隔离冷却。</span>
+          <span class="help">只影响单号、所选和一键检测的确认提示。手动检测可跳过倒计时，但不会重复提交已有检测或归组操作的账号，并消耗所选 Key 的额度。</span>
         </div>
         <div class="button-row">
           <ZButton size="small" @click="fingerprintOpen=true;generalOpen=true;showSection('rules')">指纹判定与重试</ZButton>
@@ -785,7 +785,7 @@ function save() {
 
     <section v-if="currentSection === 'manual'" ref="panel" class="panel manual" tabindex="-1" :aria-labelledby="id('manual')">
       <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><MousePointerClick :size="17" /></span><div><h3 :id="id('manual')">手动触发</h3><p>在账户页点击「检测」或「检测所选」时生效。</p></div></div>
+        <div class="panel-title"><span class="panel-icon"><MousePointerClick :size="17" /></span><div><h3 :id="id('manual')">手动触发</h3><p>在账户页点击「检测」「检测所选」或「一键检测」时生效。</p></div></div>
       </div>
       <div class="field">
         <ZSwitch v-model="confirmBeforeDetect" label="手动检测前弹出确认窗口" />

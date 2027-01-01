@@ -38,6 +38,7 @@ enum Trigger<'a> {
     Passive,
     Log,
     Cycle,
+    CycleManual(&'a str),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -612,7 +613,9 @@ impl Manager {
             {
                 return Err(fault("提交ID无效，或账户列表为空、重复、过长"));
             }
-            return self.submit_cycle(host, &ids, Some(busy_on_arrival)).await;
+            return self
+                .submit_cycle(host, &ids, request, busy_on_arrival)
+                .await;
         }
         if self.jobs.iter().any(|(job, _)| job.cycle_unsettled()) {
             return Err(fault(
@@ -631,7 +634,7 @@ impl Manager {
         trigger: Trigger<'_>,
         rows: &[Account],
     ) -> Result<Vec<String>, PluginFault> {
-        if self.cycle_enabled() && !matches!(trigger, Trigger::Cycle) {
+        if self.cycle_enabled() && !matches!(trigger, Trigger::Cycle | Trigger::CycleManual(_)) {
             return Err(fault("自动循环已接管检测，请等待该账号到期"));
         }
         let (source, plan) = match trigger {
@@ -640,6 +643,7 @@ impl Manager {
             Trigger::Passive => ("passive", None),
             Trigger::Log => ("error_code", None),
             Trigger::Cycle => ("cycle", None),
+            Trigger::CycleManual(_) => ("cycle", None),
         };
         if request.is_empty() || request.len() > 128 || ids.is_empty() || ids.len() > 500 {
             return Err(fault("提交ID无效，或账户数量不在1至500之间"));
@@ -656,7 +660,7 @@ impl Manager {
             passive: None,
             ..Config::default()
         };
-        if matches!(trigger, Trigger::Cycle) {
+        if matches!(trigger, Trigger::Cycle | Trigger::CycleManual(_)) {
             cfg.detection_method = DetectionMethod::Fingerprint;
             cfg.detection_methods.clear();
             cfg.confirmation_method = None;
@@ -710,7 +714,9 @@ impl Manager {
             );
             // Preserve replay IDs from older releases while separating new
             // requests by source, even if a manual request uses a schedule ID.
-            let existing = if self
+            let existing = if let Trigger::CycleManual(request) = trigger {
+                cycle::manual_job_id(request, id)
+            } else if self
                 .jobs
                 .iter()
                 .any(|(j, _)| j.id == legacy && j.source == source)
@@ -761,11 +767,20 @@ impl Manager {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| a.name.clone()),
                 source: source.into(),
-                cycle: if matches!(trigger, Trigger::Cycle) {
+                cycle: if matches!(trigger, Trigger::Cycle | Trigger::CycleManual(_)) {
                     let cycle = self.control.config.cycle.as_ref().unwrap();
                     let record = self.cycle_store.get(&a.id).unwrap();
                     Some(CycleJob {
-                        due_at: record.next_check_at.unwrap(),
+                        due_at: if matches!(trigger, Trigger::CycleManual(_)) {
+                            now()
+                        } else {
+                            record.next_check_at.unwrap()
+                        },
+                        manual_request: if let Trigger::CycleManual(request) = trigger {
+                            Some(request.to_owned())
+                        } else {
+                            None
+                        },
                         normal_groups: cycle.normal_groups(&a.id),
                         degraded_group_id: cycle.degraded_group_id.clone(),
                         normal_interval_minutes: cycle.normal_interval_minutes,
