@@ -572,7 +572,42 @@ try {
     await page.setViewportSize({width,height:900})
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'result overflow at '+width)
     const box=await preview.boundingBox()
+    const details=await preview.evaluate(element=>{
+      const expanded=element.closest('[data-expanded-content]')
+      let viewport=element.closest('table')?.parentElement
+      while(viewport && !['auto','scroll'].includes(getComputedStyle(viewport).overflowX))viewport=viewport.parentElement
+      return {expanded:expanded?.getBoundingClientRect().toJSON()??null,
+        result:element.closest('.detection-results')?.getBoundingClientRect().toJSON()??null,
+        tableViewport:viewport?{className:viewport.className,box:viewport.getBoundingClientRect().toJSON(),
+          clientWidth:viewport.clientWidth,scrollWidth:viewport.scrollWidth,scrollLeft:viewport.scrollLeft}:null}
+    })
+    console.log(JSON.stringify({previewLayout:{width,box,...details}}))
+    if(!box || box.x<0 || box.x+box.width>width+1){
+      await page.screenshot({path:resolve(shots,'method-results-overflow-'+width+'.png'),fullPage:true,animations:'disabled'})
+    }
     assert.ok(box && box.x>=0 && box.x+box.width<=width+1,'preview overflow at '+width)
+    if(width===1440){
+      const viewport=await preview.evaluateHandle(element=>{
+        let node=element.closest('table')?.parentElement
+        while(node && !['auto','scroll'].includes(getComputedStyle(node).overflowX))node=node.parentElement
+        return node
+      })
+      const initial=await viewport.evaluate(node=>node?{left:node.scrollLeft,max:node.scrollWidth-node.clientWidth}:null)
+      assert.ok(initial,'account table scroll viewport is missing')
+      for(const position of [0,initial.max]){
+        await viewport.evaluate((node,left)=>{node.scrollLeft=left},position)
+        await page.waitForTimeout(50)
+        const scrolled=await preview.boundingBox()
+        console.log(JSON.stringify({accountPreviewScroll:{position,box:scrolled,
+          scroll:await viewport.evaluate(node=>({clientWidth:node.clientWidth,scrollWidth:node.scrollWidth,scrollLeft:node.scrollLeft}))}}))
+        if(!scrolled || scrolled.x<0 || scrolled.x+scrolled.width>width+1){
+          await page.screenshot({path:resolve(shots,'method-results-overflow-'+width+'-scroll.png'),fullPage:true,animations:'disabled'})
+        }
+        assert.ok(scrolled && scrolled.x>=0 && scrolled.x+scrolled.width<=width+1,'preview clipped after horizontal scroll')
+      }
+      await viewport.evaluate((node,left)=>{node.scrollLeft=left},initial.left)
+      await viewport.dispose()
+    }
     await page.screenshot({path:resolve(shots,'method-results-'+width+'.png'),animations:'disabled',fullPage:true})
   }
   await results.getByRole('button',{name:'收起结果',exact:true}).focus()

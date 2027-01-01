@@ -915,6 +915,27 @@ try {
   await reportDialog.getByRole('button',{name:`显示全部 ${modelCount} 个模型`,exact:true}).click()
   assert.equal(await reportDialog.locator('.prob-row').count(),modelCount)
   await reportDialog.getByRole('button',{name:'收起',exact:true}).click()
+  const historyViewport=await reportDialog.evaluateHandle(element=>{
+    let node=element.closest('table')?.parentElement
+    while(node && !['auto','scroll'].includes(getComputedStyle(node).overflowX))node=node.parentElement
+    return node
+  })
+  const historyScroll=await historyViewport.evaluate(node=>node?{left:node.scrollLeft,max:node.scrollWidth-node.clientWidth}:null)
+  assert.ok(historyScroll,'history table scroll viewport is missing')
+  for(const position of [0,historyScroll.max]){
+    await historyViewport.evaluate((node,left)=>{node.scrollLeft=left},position)
+    await page.waitForTimeout(50)
+    const box=await reportDialog.boundingBox()
+    console.log(JSON.stringify({historyResultScroll:{position,box,
+      expanded:await reportDialog.evaluate(element=>element.closest('[data-expanded-content]')?.getBoundingClientRect().toJSON()??null),
+      scroll:await historyViewport.evaluate(node=>({clientWidth:node.clientWidth,scrollWidth:node.scrollWidth,scrollLeft:node.scrollLeft}))}}))
+    if(!box || box.x<0 || box.x+box.width>1441){
+      await page.screenshot({path:resolve(shots,'history-results-overflow-1440.png'),fullPage:true,animations:'disabled'})
+    }
+    assert.ok(box && box.x>=0 && box.x+box.width<=1441,'history result clipped after horizontal scroll')
+  }
+  await historyViewport.evaluate((node,left)=>{node.scrollLeft=left},historyScroll.left)
+  await historyViewport.dispose()
   await page.screenshot({path:resolve(shots,'report.png'),fullPage:true,animations:'disabled'})
   await closeReport()
   await page.evaluate(()=>{

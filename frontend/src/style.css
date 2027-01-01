@@ -365,8 +365,10 @@
 .attempt-meta code{font-size:11.5px;color:var(--label-2);overflow-wrap:anywhere}
 
 /* Inline results stay within their row; generated markup has its own sandbox. */
+.list-panel :is(.account-table,.history-table){container-type:inline-size}
 .list-panel td[colspan]{white-space:normal;min-width:0}
-.list-panel [data-expanded-content]{min-width:0;max-width:100%}
+/* A colspan spans the full scrollable table. Keep details at its viewport width. */
+.list-panel [data-expanded-content]{position:sticky;left:0;width:100cqw;min-width:0;max-width:100%}
 .account-result-detail{min-width:0}
 .detection-results{max-height:min(72dvh,720px);overflow:auto;overscroll-behavior:contain;min-width:0;max-width:100%;padding:0 2px 4px;font-size:13px;scrollbar-gutter:stable}
 .detection-results:focus{outline:none}
