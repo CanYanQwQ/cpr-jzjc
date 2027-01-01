@@ -641,7 +641,7 @@ class Integration(unittest.TestCase):
         self.cycle_config(passive=dict(enabled=True),triggerErrorCodes=[503],triggerCooldownMinutes=0)
         before=self.cycle_rows()['acct-test']['nextCheckAt']
         self.error_log('cycle-log',upstreamStatusCode=503)
-        self.passive_sample('cycle-passive')
+        self.passive_sample('cycle-passive',skip=True)
         result=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='cycle-manual'))
         self.assertEqual(result['submitted'],[])
         for endpoint in ['api/move-normal','api/move-degraded','api/move-original']:
@@ -2080,7 +2080,10 @@ class Integration(unittest.TestCase):
             report=self.host.request('api/report?id='+identity)
             self.assertEqual(report['verdict'],'degraded');self.assertEqual(report['groupState'],'moved')
         self.assertEqual(sorted(order),['acct-test','acct-two'])
-        self.assertEqual(self.host.move_calls,1) # Mock memberships are shared, so the second move is already satisfied.
+        self.assertEqual(self.host.move_calls,2)
+        self.assertEqual(self.host.memberships,['group-degraded'])
+        self.assertEqual(self.host.additional_accounts[0]['groups'],[dict(id='group-degraded',name='group-degraded')])
+        self.assertEqual({tuple(update['accountIds']) for update in self.host.updates},{('acct-test',),('acct-two',)})
 
     def test_cancelled_maintenance_recovers_pending_probes(self):
         self.host.additional_accounts=[{'id':'acct-two','name':'second','provider':'openai','enabled':True,'status':'normal','groups':[]}]
