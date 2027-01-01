@@ -158,12 +158,9 @@
 .move-actions .degraded:not(:disabled){color:var(--red-text)}
 .list-hint{font-size:var(--text-footnote);color:var(--label-3);white-space:nowrap}
 .queue-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;max-width:100%;padding:2px 6px 2px 10px;border-radius:var(--radius-md);background:var(--accent-tint);color:var(--accent-text);font-size:13px}
-/* Keep the result filter beside a single queue on wide screens. Wrap the
-   queue and actions together when there is only room for the filters. */
+/* Keep account filters separate so queue status shares the actions row. */
 @media(min-width:761px){
-  .list-toolbar:has(.queue-bar) .list-filters{flex-basis:728px}
-  .list-toolbar:has(.queue-bar) .list-filter:is(:nth-child(2),:nth-child(4)){flex-basis:118px;width:118px}
-  .list-toolbar:has(.queue-bar) .list-search{flex-basis:180px}
+  .account-toolbar .list-filters{flex-basis:100%}
 }
 .queue-text{display:inline-flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
 .queue-text>svg{animation:status-pulse 1.6s ease-in-out infinite}
@@ -360,6 +357,8 @@
   .overview-history{grid-template-columns:repeat(2,minmax(0,1fr))}
   .list-actions{width:100%;margin-left:0}
   .list-actions>.z-button,.list-actions>button{flex:1}
+  .account-toolbar .list-actions{min-width:0;max-width:100%;flex-wrap:wrap}
+  .account-toolbar .list-actions>button{flex:1 1 140px;min-width:0;max-width:100%}
   .list-hint{display:none}
   .rpt-kv.grid{grid-template-columns:minmax(0,1fr)}
 }

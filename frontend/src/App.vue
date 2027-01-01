@@ -908,7 +908,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
       </section>
 
       <section class="panel list-panel">
-        <div class="list-toolbar">
+        <div class="list-toolbar account-toolbar">
           <div class="list-filters">
             <ZInput v-model="search" class="list-search" placeholder="名称、邮箱或 ID" clearable aria-label="搜索账户"><template #prefix><Search :size="15" /></template></ZInput>
             <ZSelect v-model="plan" class="list-filter" :options="plans" aria-label="订阅类型筛选" />
