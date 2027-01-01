@@ -7,8 +7,27 @@
 - 清单 v2、RPC v9；management v2、maintenance v1、observer v2、middleware v7（attempt）、scheduler v4。
 - 宿主范围精确为 `=3.71.0`，兼容性测试包含目标版本、构建元数据及不支持版本的边界。
 - SDK 与打包器使用相同固定提交，保留现有资源、目标架构及私有状态声明。
+- 对照官方[管理 API](https://github.com/zyycn/codex-proxy-rs/blob/8f13e01dc723aa819475e921c8bc2655e00089af/docs/api.md)及对应类型，核对账户分页、详情与配额、分组选项、批量更新和错误日志的路由与 JSON 字段，未发现现有调用需要调整。
 
-本地未安装依赖、执行测试或构建。云端验证结果待 [GitHub Actions](https://github.com/CanYanQwQ/cpr-jzjc/actions/workflows/build.yml) 运行后补充；目前不声明测试通过。
+2027-01-01，[GitHub Actions 第 1 次运行](https://github.com/CanYanQwQ/cpr-jzjc/actions/runs/53117012221)整体成功，构建源码为 [`f75a17a27f3a91761dde365009fa99d9fb033edb`](https://github.com/CanYanQwQ/cpr-jzjc/commit/f75a17a27f3a91761dde365009fa99d9fb033edb)：
+
+| 验证项 | Linux x86_64 | Linux ARM64 |
+| --- | --- | --- |
+| Rust 单元测试 | 43 通过 | 43 通过 |
+| 宿主清单兼容性测试 | 1 通过 | 1 通过 |
+| 最终包 RPC 回归 | 186 通过 | 186 通过 |
+| Rust 格式检查、Clippy | 通过 | 通过 |
+| 前端类型检查、生产构建、API 回归 | 通过 | 通过 |
+| 包摘要、资源、ELF 架构及进程内评分 | 通过，84 个内置模型 | 通过，84 个内置模型 |
+
+两份安装包均由 GitHub 原生 runner 在 Debian 12 容器中构建，并使用相同目标提交的官方 CLI 打包：
+
+| 目标架构 | 包大小（字节） | 安装包 SHA-256 |
+| --- | --- | --- |
+| x86_64-unknown-linux-gnu | 14992196 | `c341fca6596ca88d8cc0b7b4c2667822cbbd267f551136467375efb68bce5327` |
+| aarch64-unknown-linux-gnu | 14802391 | `824ec4544f0855cf9cb4e67eca29acd9d57b6ef744edeb6d42af93f306fff107` |
+
+本次发布直接使用该运行已测试的安装包及其 `.sha256`，后续提交仅补充 Markdown 验证记录，未修改代码和构建输入。本地未安装项目依赖、执行测试或构建。
 
 未在真实 CPR 实例安装或使用真实账户验证。下方为上游历史记录，不代表本分支 v1.0.1 的测试结果。
 
