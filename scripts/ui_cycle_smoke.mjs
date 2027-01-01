@@ -34,6 +34,13 @@ try {
       groups:[{id:'group-current',name:'CPR业务组'}],
     }))
     f.cycle={enabled:false,firstEnabledAt:null,error:null,accounts:[]}
+    if(location.search==='?missing-target'){
+      b.config.keyId=b.keys[0].id
+      Object.assign(b.config.cycle,{enabled:true,fallbackGroupId:'group-fallback',degradedGroupId:'group-degraded',
+        accountGroups:{'missing-account':['deleted-group']}})
+      f.cycle.enabled=true
+      f.cycle.firstEnabledAt=Date.now()
+    }
     f.revision=1
     window.__fixture=f
     window.__calls=[]
@@ -175,8 +182,7 @@ try {
     await page.screenshot({path:resolve(shots,viewport.width===1440?'cycle-accounts-desktop.png':'cycle-accounts-mobile.png'),fullPage:true})
   }
   // A deleted account must not leave an invalid manual target impossible to clear.
-  await page.evaluate(()=>{window.__fixture.bootstrap.config.cycle.accountGroups['missing-account']=['deleted-group']})
-  await page.reload()
+  await page.goto('http://plugin.test/?missing-target')
   await page.getByRole('button',{name:'参数配置',exact:true}).click()
   await page.getByRole('textbox',{name:'搜索正常目标账号',exact:true}).fill('missing-account')
   await select('正常目标账号','missing-account · 账号暂不可见，仍可清除插件目标')

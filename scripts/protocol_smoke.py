@@ -685,6 +685,39 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(self.host.executions),1)
         self.assertEqual(self.host.memberships,['group-fallback'])
 
+    def test_cycle_deleted_account_releases_failed_action_without_reprobing(self):
+        self.host.additional_accounts=[dict(id='acct-gone',name='deleted later',provider='openai',
+            enabled=True,status='normal',addedAt=self.host.added_at,groups=[dict(id='group-test',name='测试组')])]
+        self.cycle_config(dict(scope='ids',accountIds=['acct-gone'],
+                               accountGroups={'acct-gone':['group-normal-a']}))
+        self.cycle_restart(['acct-gone']);self.host.fail_move=True;self.host.tick(2)
+        identity=self.cycle_rows()['acct-gone']['jobId']
+        self.assertIsNotNone(identity)
+        original=self.host.callback
+        def unavailable(method,p,body):
+            if method=='host.http.dispatch' and p['uri'].startswith('/api/admin/accounts?'):
+                raise SimulatedFault('account directory unavailable')
+            return original(method,p,body)
+        self.host.callback=unavailable
+        self.host.tick()
+        self.assertEqual(self.cycle_rows()['acct-gone']['jobId'],identity)
+        self.assertNotEqual(self.cycle_rows()['acct-gone']['state'],'paused')
+        self.host.callback=original
+        self.host.additional_accounts=[]
+        self.host.fail_move=False
+        probes=len(self.host.executions);updates=len(self.host.updates)
+        self.host.tick(2)
+        row=self.cycle_rows()['acct-gone']
+        self.assertEqual(row['state'],'paused')
+        self.assertIsNone(row['jobId'])
+        self.assertEqual(len(self.host.executions),probes)
+        self.assertEqual(len(self.host.updates),updates)
+        self.host.request('api/delete',dict(id=identity))
+        self.cycle_restart();self.host.tick(2)
+        self.assertEqual(self.cycle_rows()['acct-gone']['state'],'paused')
+        self.assertEqual(len(self.host.executions),probes)
+        self.assertEqual(len(self.host.updates),updates)
+
     def test_directory_pages_snapshot_and_live_duty(self):
         self.config()
         h=self.host

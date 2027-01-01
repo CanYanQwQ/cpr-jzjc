@@ -1,5 +1,5 @@
-mod origins;
 mod cycle;
+mod origins;
 mod schedules;
 mod storage;
 use crate::progress::Progress;
@@ -527,7 +527,9 @@ impl Manager {
                         || job.disable_state == "failed")
             })
         {
-            return Err(fault("请先完成或取消旧检测及待处理移组、停用操作，再开启自动循环"));
+            return Err(fault(
+                "请先完成或取消旧检测及待处理移组、停用操作，再开启自动循环",
+            ));
         }
         // A stale revision or validation error is read-only. Once mutation
         // starts, any error (including pruning) requires a durable reload.
@@ -589,9 +591,9 @@ impl Manager {
         Ok(reply)
     }
     fn account_busy(&self, id: &str) -> bool {
-        self.jobs
-            .iter()
-            .any(|(j, _)| j.account_id == id && (j.active() || j.actions_pending() || j.cycle_unsettled()))
+        self.jobs.iter().any(|(j, _)| {
+            j.account_id == id && (j.active() || j.actions_pending() || j.cycle_unsettled())
+        })
     }
     pub async fn submit(
         &mut self,
@@ -601,7 +603,10 @@ impl Manager {
         busy_on_arrival: &BTreeSet<String>,
     ) -> Result<Vec<String>, PluginFault> {
         if self.cycle_enabled() {
-            if request.is_empty() || request.len() > 128 || ids.is_empty() || ids.len() > 500
+            if request.is_empty()
+                || request.len() > 128
+                || ids.is_empty()
+                || ids.len() > 500
                 || ids.iter().any(|id| id.is_empty() || id.len() > 128)
                 || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
             {
@@ -610,7 +615,9 @@ impl Manager {
             return self.submit_cycle(host, &ids, Some(busy_on_arrival)).await;
         }
         if self.jobs.iter().any(|(job, _)| job.cycle_unsettled()) {
-            return Err(fault("自动循环仍有检测或移组待完成，请先处理后再使用旧检测"));
+            return Err(fault(
+                "自动循环仍有检测或移组待完成，请先处理后再使用旧检测",
+            ));
         }
         let rows = host::accounts(host).await?;
         self.submit_from(host, ids, request, Trigger::Manual(busy_on_arrival), &rows)
@@ -748,7 +755,11 @@ impl Manager {
                 id: id.clone(),
                 active_top_p: cfg.uses_top_p(),
                 account_id: a.id.clone(),
-                account_name: a.email.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| a.name.clone()),
+                account_name: a
+                    .email
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| a.name.clone()),
                 source: source.into(),
                 cycle: if matches!(trigger, Trigger::Cycle) {
                     let cycle = self.control.config.cycle.as_ref().unwrap();
@@ -832,7 +843,10 @@ impl Manager {
             .iter()
             .position(|(j, _)| j.id == id)
             .ok_or_else(|| fault("任务不存在"))?;
-        if self.jobs[i].0.active() || self.jobs[i].0.actions_pending() || self.jobs[i].0.cycle_unsettled() {
+        if self.jobs[i].0.active()
+            || self.jobs[i].0.actions_pending()
+            || self.jobs[i].0.cycle_unsettled()
+        {
             return Err(fault("请先取消活动检测，或等待调度与移组操作结束"));
         }
         self.remove_jobs(host, &BTreeSet::from([id.to_owned()]))
@@ -1648,7 +1662,7 @@ impl Manager {
             self.passive.flush(host).await?;
             self.reconcile_cycle_jobs(host).await?;
             self.prune(host).await?;
-            if self.cycle_enabled() {
+            if self.cycle_enabled() || self.jobs.iter().any(|(job, _)| job.cycle_unsettled()) {
                 self.run_cycle(host).await?;
             } else if !self.jobs.iter().any(|(job, _)| job.cycle_unsettled()) {
                 self.poll_triggers(host).await?;
@@ -1662,9 +1676,11 @@ impl Manager {
                 self.save_job(host, i).await?;
             }
         }
-        if maintenance && !self.cycle_enabled()
+        if maintenance
+            && !self.cycle_enabled()
             && !self.jobs.iter().any(|(job, _)| job.cycle_unsettled())
-            && self.control.next_due.is_some_and(|d| d <= now()) {
+            && self.control.next_due.is_some_and(|d| d <= now())
+        {
             self.run_due_plans(host).await?;
         }
         Ok(())

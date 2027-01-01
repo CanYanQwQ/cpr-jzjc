@@ -206,8 +206,7 @@ impl Default for CycleConfig {
 
 impl CycleConfig {
     pub fn includes(&self, account: &Account) -> bool {
-        account.supported
-            && (self.scope == "all" || self.account_ids.contains(&account.id))
+        account.supported && (self.scope == "all" || self.account_ids.contains(&account.id))
     }
 
     pub fn normal_groups(&self, account_id: &str) -> Vec<String> {
@@ -230,7 +229,9 @@ impl CycleConfig {
             return Err("自动循环的时间须为 1–43200 分钟".into());
         }
         let valid_id = |id: &str| {
-            !id.is_empty() && id.len() <= 128 && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+            !id.is_empty()
+                && id.len() <= 128
+                && !id.chars().any(|c| c.is_whitespace() || c.is_control())
         };
         if !["all", "ids"].contains(&self.scope.as_str())
             || self.account_ids.len() > 100_000
@@ -250,9 +251,9 @@ impl CycleConfig {
         for (id, groups) in &self.account_groups {
             if !valid_id(id)
                 || groups.len() > 100
-                || groups.iter().any(|group| {
-                    !valid_id(group) || group == &self.degraded_group_id
-                })
+                || groups
+                    .iter()
+                    .any(|group| !valid_id(group) || group == &self.degraded_group_id)
                 || groups.iter().collect::<BTreeSet<_>>().len() != groups.len()
             {
                 return Err("账号正常目标组须为不含降智组的有效分组，最多 100 个".into());

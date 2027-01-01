@@ -47,7 +47,7 @@ const cycleAccounts = computed(() => new Map((cycleStatus.value?.accounts ?? [])
 const cycleOf = (a: Account) => cycleAccounts.value.get(a.id)
 const cycleLabels: Record<CycleAccount['state'], string> = {
   waiting_first: '等待首次检测', healthy: '正常巡检等待中', degraded: '降智冷却中', queued: '已排队',
-  running: '正在指纹检测', moving: '正在处理归组', error: '需要处理', paused: '暂缓检测',
+  running: '正在指纹检测', moving: '正在处理归组', error: '存在异常', paused: '暂缓检测',
 }
 const cycleTone = (state: CycleAccount['state']): Tone => ({ waiting_first: 'info', healthy: 'success', degraded: 'danger', queued: 'info', running: 'primary', moving: 'warning', error: 'warning', paused: 'neutral' } as Record<CycleAccount['state'], Tone>)[state]
 const cycleResult = (a: Account) => {
@@ -61,6 +61,7 @@ const cycleTargets = (a: Account) => {
 function cycleWait(a: Account) {
   const state = cycleOf(a)
   if (state?.jobId) return ['moving', 'error'].includes(state.state) ? '先完成归组，再安排下次检测' : '本轮完成并归组后安排下次'
+  if (state?.state === 'paused') return '保留到期时间，恢复可检测后继续'
   const next = state?.nextCheckAt
   if (next == null) return '尚未安排时间'
   const minutes = Math.ceil((next - clock.value) / 60000)
@@ -70,6 +71,13 @@ function cycleWait(a: Account) {
   return `约 ${Math.floor(minutes / 1440)} 天 ${Math.floor(minutes % 1440 / 60)} 小时后`
 }
 let lastCycleSync = 0, cycleSyncing = false
+const unsettledCycleJobIds = computed(() => {
+  const ids = new Set((cycleStatus.value?.accounts ?? []).flatMap(a => a.jobId ? [a.jobId] : []))
+  for (const job of jobs.value) {
+    if (job.source === 'cycle' && (active(job) || ['pending', 'attempting'].includes(job.groupState) || (!cycleStatus.value && job.groupState === 'failed'))) ids.add(job.id)
+  }
+  return ids
+})
 const lastHit = ref<ErrorTrigger>()
 const hitOpen = ref(false)
 const timeOfDay = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
@@ -130,8 +138,8 @@ const trendTitle = (job: Job) => date(job.finishedAt || job.createdAt) + ' · ' 
 const cycleCanDetect = (a: Account) => {
   if (!cycleEnabled.value) return true
   const state = cycleOf(a)
-  return !!cycleStatus.value?.enabled && !cycleError.value && !!state && state.nextCheckAt != null && state.nextCheckAt <= clock.value
-    && ['waiting_first', 'healthy', 'degraded', 'error'].includes(state.state) && !state.jobId
+  return !!cycleStatus.value?.enabled && !cycleError.value && !cycleStatus.value.error && !!state && state.nextCheckAt != null && state.nextCheckAt <= clock.value
+    && ['waiting_first', 'healthy', 'degraded', 'error'].includes(state.state) && !state.jobId && !['quota_paused', 'disabled'].includes(a.status)
 }
 const canDetect = (a: Account) => !!config.value && dutyAllowed(a) && a.enabled && a.supported && !processingAccounts.value.has(a.id) && cycleCanDetect(a)
 const filtered = computed(() => accounts.value.filter(a => {
@@ -249,7 +257,8 @@ function when(value?: number | null) {
 }
 const nextRun = computed(() => {
   if (cycleEnabled.value) {
-    const due = (cycleStatus.value?.accounts ?? []).filter(a => a.state !== 'paused' && !a.jobId && a.nextCheckAt != null).map(a => a.nextCheckAt!)
+    const existing = accountsReady.value ? new Set(accounts.value.map(a => a.id)) : null
+    const due = (cycleStatus.value?.accounts ?? []).filter(a => (!existing || existing.has(a.accountId)) && a.state !== 'paused' && !a.jobId && a.nextCheckAt != null).map(a => a.nextCheckAt!)
     return due.reduce<number | null>((earliest, time) => earliest == null || time < earliest ? time : earliest, null)
   }
   return autoEnabled.value ? nextDue.value : null
@@ -265,7 +274,7 @@ const degradedModels = computed(() => new Set(config.value?.degradedModels ?? []
 
 const history = computed(() => jobs.value.filter(j => (!historyPlan.value || j.plan?.id === historyPlan.value) && (!historySearch.value || `${j.accountName} ${j.accountId}`.toLowerCase().includes(historySearch.value.toLowerCase())) && (!historyVerdict.value || resultCategory(j) === historyVerdict.value)))
 const historyCounts = computed(() => { const c: Record<string, number> = { degraded:0, no_match:0, other:0 }; for (const j of jobs.value) { const k = resultCategory(j); c[k] = (c[k] ?? 0) + 1 } return c })
-const historyDeletable = (j: Job) => !active(j) && !['pending','attempting'].includes(j.disableState) && !['pending','attempting'].includes(j.groupState)
+const historyDeletable = (j: Job) => !active(j) && !['pending','attempting'].includes(j.disableState) && !['pending','attempting'].includes(j.groupState) && !unsettledCycleJobIds.value.has(j.id)
 const historyCandidates = computed(() => history.value.filter(historyDeletable))
 const selectedHistory = computed(() => jobs.value.filter(j => historySelected.value.includes(j.id) && historyDeletable(j)))
 const allHistory = computed(() => historyCandidates.value.length > 0 && historyCandidates.value.every(j => historySelected.value.includes(j.id)))
@@ -310,7 +319,7 @@ async function refreshJobs() {
   await refreshCycle(true)
 }
 async function refreshCycle(force = false) {
-  if (cycleSyncing || (!force && (!cycleEnabled.value || Date.now() - lastCycleSync < 10000))) return
+  if (cycleSyncing || (!force && ((!cycleEnabled.value && !unsettledCycleJobIds.value.size) || Date.now() - lastCycleSync < 10000))) return
   cycleSyncing = true
   const epoch = progressEpoch
   lastCycleSync = Date.now()
@@ -785,8 +794,15 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
       <ZButton size="small" @click="loadAccounts()">重试读取账户</ZButton>
     </div>
     <p v-if="progressError" class="notice tone-warning" role="status">任务进度刷新失败，将自动重试。{{ progressError }}</p>
-    <p v-if="cycleEnabled && cycleError" class="notice tone-warning" role="status">{{ cycleError }} 同步恢复前暂停页面手动提交，服务端调度不受页面影响。</p>
-    <p v-if="!cycleEnabled && cycleJobs" class="notice tone-info" role="status">自动循环已关闭，已有 {{ cycleJobs }} 个循环任务仍按提交时的设置继续执行。若要停止本轮，请使用「停止循环队列」。</p>
+    <p v-if="(cycleEnabled || unsettledCycleJobIds.size) && (cycleError || cycleStatus?.error)" class="notice tone-warning" role="status">
+      {{ cycleError || cycleStatus?.error }}
+      <template v-if="cycleError">同步恢复前暂停页面手动提交，服务端调度不受页面影响。</template>
+    </p>
+    <p v-if="!cycleEnabled && unsettledCycleJobIds.size" class="notice tone-info" role="status">
+      自动循环已关闭，仍有 {{ unsettledCycleJobIds.size }} 个已提交的循环任务或归组操作待处理。
+      <template v-if="cycleJobs">若要停止本轮检测，请使用「停止循环队列」。</template>
+      <template v-else>归组异常请打开对应检测报告处理。</template>
+    </p>
 
     <div v-if="tab==='accounts'" key="accounts" class="view">
       <div v-if="!cycleEnabled && config?.reviewTestGroup" class="notice review-actions tone-warning" role="status">
@@ -914,6 +930,15 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           </template>
           <template #result="{row}">
             <span v-if="!row.supported" class="cell-empty">暂不支持此提供方</span>
+            <div v-else-if="cycleEnabled" class="cell-stack">
+              <div class="cell-line">
+                <span class="pill dot" :class="`tone-${cycleResult(row)==='degraded' ? 'danger' : cycleResult(row)==='no_match' ? 'success' : 'neutral'}`">{{ cycleResult(row)==='other' ? '尚无明确结论' : verdict(cycleResult(row)) }}</span>
+                <span v-if="jobOf(row)?.source==='cycle' && resultCategory(jobOf(row))!=='other' && jobOf(row)?.prediction" class="cand-inline" :class="{ 'is-degraded': degradedModels.has(jobOf(row)!.prediction!) }" :title="`最近指纹候选 ${jobOf(row)!.prediction}`"><span class="mono">{{ jobOf(row)!.prediction }}</span><b class="tabular">{{ jobOf(row)!.probability == null ? '仅排名' : percent(jobOf(row)!.probability) }}</b></span>
+              </div>
+              <span class="cell-sub">{{ cycleResult(row)==='other' ? '等待首次明确的指纹结论' : '已保存的循环结论，不因本轮失败或历史清理改变' }}</span>
+              <span v-if="jobOf(row)" class="cell-sub">{{ jobOf(row)!.source==='cycle' ? '本轮检测' : '历史检测' }} · {{ verdict(shownVerdict(jobOf(row)!)) }}</span>
+              <span v-if="jobOf(row) && detailText(jobOf(row)!)" class="cell-sub live-progress" :class="detailClass(jobOf(row)!)" role="status">{{ detailText(jobOf(row)!) }}</span>
+            </div>
             <div v-else-if="jobOf(row)" class="cell-stack">
               <div class="cell-line">
                 <span class="pill dot" :class="[`tone-${verdictTone(shownVerdict(jobOf(row)!))}`, { pulse: active(jobOf(row)) }]">{{ verdict(shownVerdict(jobOf(row)!)) }}</span>
@@ -923,16 +948,12 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
               <span v-if="active(jobOf(row)!) && conclusion(row)" class="cell-sub">上次结论 · {{ verdict(conclusion(row)!.verdict) }}</span>
               <span v-if="detailText(jobOf(row)!)" class="cell-sub live-progress" :class="detailClass(jobOf(row)!)" role="status" :title="detailText(jobOf(row)!)">{{ detailText(jobOf(row)!) }}</span>
             </div>
-            <div v-else-if="cycleEnabled && cycleOf(row)?.lastVerdict !== 'unknown' && cycleOf(row)?.lastVerdict" class="cell-stack">
-              <span class="pill dot" :class="`tone-${cycleResult(row)==='degraded' ? 'danger' : 'success'}`">{{ verdict(cycleResult(row)) }}</span>
-              <span class="cell-sub">已保存的循环结论 · 历史可能已清理</span>
-            </div>
             <span v-else class="cell-empty">尚未检测</span>
           </template>
           <template #cycle="{row}">
             <div v-if="cycleOf(row)" class="cell-stack">
               <span class="pill dot" :class="`tone-${cycleTone(cycleOf(row)!.state)}`">{{ cycleLabels[cycleOf(row)!.state] }}</span>
-              <time v-if="cycleOf(row)!.nextCheckAt != null && !cycleOf(row)!.jobId" class="cell-time tabular" :title="date(cycleOf(row)!.nextCheckAt)">{{ shortWhen(cycleOf(row)!.nextCheckAt!) }}</time>
+              <time v-if="cycleOf(row)!.nextCheckAt != null && !cycleOf(row)!.jobId" class="cell-time tabular" :title="date(cycleOf(row)!.nextCheckAt)">{{ cycleOf(row)!.state==='paused' ? '原到期：' : '' }}{{ shortWhen(cycleOf(row)!.nextCheckAt!) }}</time>
               <span class="cell-sub">{{ cycleWait(row) }}</span>
               <span v-if="cycleOf(row)!.error" class="cell-sub text-warning" role="status">{{ cycleOf(row)!.error }}</span>
             </div>
